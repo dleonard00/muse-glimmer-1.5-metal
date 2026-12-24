@@ -1,5 +1,5 @@
 // ============================================================================
-// glimmer15-http — Native C++20 Bare-Metal HTTP/1.1 Keep-Alive + SSE Server
+// muse-glimmer-http — Native C++20 Bare-Metal HTTP/1.1 Keep-Alive + SSE Server
 // for meta-models/Muse-Glimmer-1.5-30B (BF16) + Q4_0 DFlash-2 Assistant
 //
 // Zero Python on the hot decode path / Zero GIL / Zero ctypes / O(1) Native
@@ -143,10 +143,10 @@ public:
         if (!from_fp_) return false;
         char buf[256];
         if (!fgets(buf, sizeof(buf), from_fp_) || strncmp(buf, "READY", 5) != 0) {
-            fprintf(stderr, "[glimmer15-http] tokenizer_helper failed to become READY\n");
+            fprintf(stderr, "[muse-glimmer-http] tokenizer_helper failed to become READY\n");
             return false;
         }
-        fprintf(stderr, "[glimmer15-http] Prompt tokenizer helper READY (pid=%d)\n", (int)pid_);
+        fprintf(stderr, "[muse-glimmer-http] Prompt tokenizer helper READY (pid=%d)\n", (int)pid_);
         return true;
     }
 
@@ -283,7 +283,7 @@ public:
         }
         for (size_t i = 0; i < NUM_WORKERS; ++i) ts[i].join();
         if (ok.load()) {
-            fprintf(stderr, "[glimmer15-http] 4-worker TokenizerPool READY (sticky Worker-0 for >=4 KiB)\n");
+            fprintf(stderr, "[muse-glimmer-http] 4-worker TokenizerPool READY (sticky Worker-0 for >=4 KiB)\n");
         }
         return ok.load();
     }
@@ -1840,7 +1840,7 @@ int main(int argc, char** argv) {
     }
 
     if (shader_path.empty()) {
-        std::string cand_lib = repo_dir + "/build/glimmer15.metallib";
+        std::string cand_lib = repo_dir + "/build/muse_glimmer.metallib";
         std::string cand_src = repo_dir + "/metal/kernels_glimmer15.metal";
         struct stat st_lib{}, st_src{};
         bool has_lib = (::stat(cand_lib.c_str(), &st_lib) == 0);
@@ -1868,12 +1868,12 @@ int main(int argc, char** argv) {
     tok_thr.join();
 
     if (!eng_ok) {
-        fprintf(stderr, "[glimmer15-http] FATAL: engine init failed\n");
+        fprintf(stderr, "[muse-glimmer-http] FATAL: engine init failed\n");
         tok_client.stop();
         return 1;
     }
     if (!detok_ok.load() || !tok_ok.load()) {
-        fprintf(stderr, "[glimmer15-http] FATAL: tokenizer init failed (detok=%d, helper=%d, model_dir=%s)\n",
+        fprintf(stderr, "[muse-glimmer-http] FATAL: tokenizer init failed (detok=%d, helper=%d, model_dir=%s)\n",
                 (int)detok_ok.load(), (int)tok_ok.load(), model_dir.c_str());
         return 1;
     }
@@ -1902,7 +1902,7 @@ int main(int argc, char** argv) {
     g_listen_fd.store(lfd);
 
     double ready_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    fprintf(stderr, "[glimmer15-http] Ready on http://%s:%d in %.2fs (slots=%u, max_ctx=%u, dflash2=%d, ultra=%d)\n",
+    fprintf(stderr, "[muse-glimmer-http] Ready on http://%s:%d in %.2fs (slots=%u, max_ctx=%u, dflash2=%d, ultra=%d)\n",
             host.c_str(), port, ready_s, worker.max_slots, max_ctx,
             worker.use_dflash ? 1 : 0, eng.is_ultra() ? 1 : 0);
 

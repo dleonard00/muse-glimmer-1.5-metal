@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Control script for Muse-Glimmer-1.5-30B Bare-Metal Metal 4.1 + NAX Engine (Native C++20 glimmer15-http).
+# Control script for Muse-Glimmer-1.5-30B Bare-Metal Metal 4.1 + NAX Engine (Native C++20 muse-glimmer-http).
 set -euo pipefail
 
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
@@ -26,7 +26,7 @@ elif [[ -d "$HOME/models/meta/Muse-Glimmer-1.5-30B-assistant" ]]; then DFLASH_DI
 else DFLASH_DIR="$HOME/models/Muse-Glimmer-1.5-30B-assistant"; fi
 
 PYTHON_BIN="${GLIMMER_PYTHON:-${DIR}/.venv/bin/python}"
-HTTP_BIN="${DIR}/build/glimmer15-http"
+HTTP_BIN="${DIR}/build/muse-glimmer-http"
 LOG_DIR="$DIR/logs"
 mkdir -p "$LOG_DIR"
 LOG_FILE="$LOG_DIR/server-${PORT}.log"
@@ -65,7 +65,7 @@ ensure_env() {
     uv sync
   fi
   if [[ ! -x "$HTTP_BIN" ]]; then
-    echo "Building glimmer15-http..."
+    echo "Building muse-glimmer-http..."
     if xcrun --find metal >/dev/null 2>&1; then make -j4 metallib; fi
     make -j4 http
   fi

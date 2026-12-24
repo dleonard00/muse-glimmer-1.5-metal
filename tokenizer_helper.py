@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lightweight prompt-only Jinja chat template + HF tokenizer sidecar for glimmer15-http.
+"""Lightweight prompt-only Jinja chat template + HF tokenizer sidecar for muse-glimmer-http.
 Never touched during decode or SSE streaming (0% CPU & 0 GIL during generation).
 Supports OpenAI /v1/chat/completions, OpenAI /v1/completions, and Anthropic /v1/messages.
 """
