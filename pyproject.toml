@@ -1,0 +1,15 @@
+[project]
+name = "muse-glimmer-1.5-metal"
+version = "0.1.0"
+description = "Bare-metal C++20 / Metal 4.1 + NAX inference engine for meta-models/Muse-Glimmer-1.5-30B (BF16) + DFlash-2 assistant"
+requires-python = ">=3.12"
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
+dependencies = [
+    "transformers>=5.0.0",
+    "tokenizers>=0.22.0",
+    "safetensors>=0.7.0",
+    "jinja2>=3.1.0",
+    "httpx>=0.28.0",
+    "numpy>=2.0.0",
+]
