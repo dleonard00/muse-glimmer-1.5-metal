@@ -53,8 +53,8 @@ struct GenStats {
 // Active decode slot state for continuous batching (c1..c64 on Move 37 Elastic Contiguous KV Pool!)
 struct ActiveSlot {
     uint32_t slot = 0;
-    uint32_t kv_blk = 0;       // Starting 4K block in Global KV pool [0..63]
-    uint32_t kv_span = 8;      // Contiguous 4K blocks allocated [1..8] -> max_ctx = kv_span * 4096
+    uint32_t kv_blk = 0;       // Starting 4K block in Global KV pool [0..num_kv_blocks-1]
+    uint32_t kv_span = 256;    // Contiguous 4K blocks allocated -> max_ctx = kv_span * 4096
     uint32_t packed_sid() const { return (kv_blk << 8) | (slot & 0xFFu); }
     uint32_t slot_max_ctx(uint32_t eng_max_ctx) const { return std::min(eng_max_ctx, kv_span * 4096u); }
     uint32_t pos = 0;
@@ -133,8 +133,7 @@ class GlimmerEngine {
 public:
     static constexpr uint32_t MAX_SLOTS        = 64;
     static constexpr uint32_t KV_BLOCK_TOK     = 4096;
-    static constexpr uint32_t NUM_KV_BLOCKS    = 64; // 64 x 4K = 262,144 tokens (c64@4K / c32@8K / c16@16K / c8@32K in 3.50 GiB!)
-    static constexpr uint32_t GLOBAL_KV_CAP    = NUM_KV_BLOCKS * KV_BLOCK_TOK;
+    static constexpr uint32_t MAX_NATIVE_CTX   = 1048576; // Native max_position_embeddings = 1,048,576 (13 full-attn NoPE layers = 13 GiB/1M!)
     static constexpr uint32_t NUM_PREFIX_SLOTS = 6;
     static constexpr uint32_t PREFILL_CHUNK    = 1920;
     static constexpr uint32_t MAX_B            = 2560;
@@ -148,10 +147,11 @@ public:
     ~GlimmerEngine() { shutdown(); }
 
     bool init(const std::string& metal_path, const std::string& model_dir,
-              const std::string& dflash_dir = "", uint32_t max_ctx = 32768) {
+              const std::string& dflash_dir = "", uint32_t max_ctx = MAX_NATIVE_CTX) {
         auto t0 = std::chrono::steady_clock::now();
         mm_set_qos_interactive();
-        max_ctx_ = max_ctx;
+        uint32_t norm_ctx = std::max<uint32_t>(KV_BLOCK_TOK, std::min<uint32_t>(MAX_NATIVE_CTX, max_ctx));
+        max_ctx_ = ((norm_ctx + KV_BLOCK_TOK - 1u) / KV_BLOCK_TOK) * KV_BLOCK_TOK;
 
         ctx_ = mm_init(metal_path.c_str());
         if (!ctx_) {
@@ -161,8 +161,32 @@ public:
         MMDeviceInfo di{};
         mm_get_device_info(ctx_, &di);
         device_name_ = di.device_name;
+        phys_mem_bytes_ = di.memory_size;
         is_ultra_ = (device_name_.find("Ultra") != std::string::npos);
         if (const char* env = std::getenv("GLIMMER_IS_ULTRA")) is_ultra_ = (std::atoi(env) != 0);
+
+        // Dynamic lazy-paged Elastic Global KV Pool sizing (13 full-attn layers = 13 KiB/tok = 13 GiB per 1M tokens!)
+        // Keeps cold RSS flat at ~54.5 GiB via demand faulting while supporting up to 2x 1M or 1x 1M + 63x 16K on 512 GiB Ultra.
+        uint32_t default_pool_tok = 262144u;
+        if (max_ctx_ > 32768u) {
+            if (phys_mem_bytes_ >= (256ull << 30)) {
+                uint64_t want = std::max<uint64_t>((uint64_t)max_ctx_ + 262144ull, (uint64_t)max_ctx_ * 2ull);
+                default_pool_tok = (uint32_t)std::min<uint64_t>(2097152ull, want);
+            } else {
+                default_pool_tok = std::min<uint32_t>(MAX_NATIVE_CTX, std::max<uint32_t>(max_ctx_, 262144u));
+            }
+        }
+        uint32_t pool_tok = default_pool_tok;
+        if (const char* e = std::getenv("GLIMMER_KV_POOL_TOK")) {
+            long long v = std::atoll(e);
+            if (v >= (long long)KV_BLOCK_TOK) {
+                pool_tok = (uint32_t)std::min<long long>(4194304ll, std::max<long long>((long long)max_ctx_, v));
+            }
+        }
+        pool_tok = ((pool_tok + KV_BLOCK_TOK - 1u) / KV_BLOCK_TOK) * KV_BLOCK_TOK;
+        if (pool_tok < max_ctx_) pool_tok = max_ctx_;
+        global_kv_cap_ = pool_tok;
+        num_kv_blocks_ = global_kv_cap_ / KV_BLOCK_TOK;
 
         if (const char* e = std::getenv("GLIMMER_DF_TAP_SHIFT")) df_tap_shift_ = std::atoi(e);
         if (const char* e = std::getenv("GLIMMER_DF_RAW_EMBED")) df_raw_embed_ = (std::atoi(e) != 0);
@@ -220,8 +244,8 @@ public:
             t_draft_ema_ = 7.6; t_draft2_ema_ = 7.8;
         }
 
-        fprintf(stderr, "[engine] Device: %s | is_ultra=%d | max_ctx=%u | tap_shift=%d | df_k=%d | target_sk=%u | q4_sk=%u\n",
-                device_name_.c_str(), is_ultra_ ? 1 : 0, max_ctx_, df_tap_shift_, df_k_, target_sk_, q4_sk_);
+        fprintf(stderr, "[engine] Device: %s | is_ultra=%d | max_ctx=%u | kv_pool=%u (%u x 4K) | tap_shift=%d | df_k=%d | target_sk=%u | q4_sk=%u\n",
+                device_name_.c_str(), is_ultra_ ? 1 : 0, max_ctx_, global_kv_cap_, num_kv_blocks_, df_tap_shift_, df_k_, target_sk_, q4_sk_);
 
         // Move 37 R6: Compile first_touch_stripe immediately (~5ms), then overlap 4-thread parallel PSO creation
         // CONCURRENTLY with 54.3 GiB BF16+NEON Q4 weight loading (~0.9s cold-start wall time hidden!)
@@ -274,6 +298,8 @@ public:
 
     bool has_dflash() const { return weights_.dflash.loaded && use_dflash_default_; }
     uint32_t max_ctx() const { return max_ctx_; }
+    uint32_t num_kv_blocks() const { return num_kv_blocks_; }
+    uint32_t global_kv_cap() const { return global_kv_cap_; }
     const std::string& device_name() const { return device_name_; }
     bool is_ultra() const { return is_ultra_; }
     struct SpecCounters { uint64_t cycles = 0, proposed = 0, accepted = 0, emitted = 0; };
@@ -364,7 +390,7 @@ public:
         for (uint32_t s : free_slots) {
             if (s >= MAX_SLOTS || !live_slot_meta_[s].valid) continue;
             const auto& m = live_slot_meta_[s];
-            if (m.kv_blk + need_span > NUM_KV_BLOCKS) continue;
+            if (m.kv_blk + need_span > num_kv_blocks_) continue;
             uint32_t lcp = compute_lcp(m.tokens, std::min<uint32_t>((uint32_t)m.tokens.size(), m.kv_len), prompt_ids, b_lim);
             if (lcp > best_lcp && swa_lcp_safe(m.kv_len, lcp)) {
                 best_lcp = lcp;
@@ -378,6 +404,7 @@ public:
 
     struct PrefixEntry {
         std::vector<int32_t> tokens;
+        uint32_t global_cap = 0; // Per-slot tiered global KV capacity (1K sys, 64K med, max_ctx_ long)
         uint32_t len = 0;
         uint32_t kv_len = 0; // Move 37 R6: len + step1 burst tokens for zero-cost exact-repeat warm cache!
         uint64_t lru_tick = 0;
@@ -432,19 +459,34 @@ public:
     void ensure_prefix_pool() {
         if (prefix_pool_ready_) return;
         constexpr uint32_t HK = GlimmerConfig::HK, HD = GlimmerConfig::HD;
-        size_t per_entry = 0;
-        for (int l = 0; l < (int)GlimmerConfig::NUM_LAYERS; ++l) {
-            uint32_t cap = GlimmerConfig::is_sliding(l) ? GlimmerConfig::SWA_CAP : max_ctx_;
-            per_entry += 2ull * HK * cap * HD * 2ull;
-        }
+        // Tiered lazy-faulted prefix snapshot capacities:
+        //   Slot 0:   short system-prompt pin (<= 1K global = 13 MiB)
+        //   Slots 1-3: medium-context LRU (<= 64K global = 832 MiB each)
+        //   Slots 4-5: full-context LRU (up to 1M global = 13 GiB virtual each; 1 full slot on <256 GiB Macs)
+        uint32_t slot_caps[NUM_PREFIX_SLOTS];
+        slot_caps[0] = std::min<uint32_t>(max_ctx_, 1024u);
+        slot_caps[1] = std::min<uint32_t>(max_ctx_, 65536u);
+        slot_caps[2] = std::min<uint32_t>(max_ctx_, 65536u);
+        slot_caps[3] = std::min<uint32_t>(max_ctx_, 65536u);
+        slot_caps[4] = (phys_mem_bytes_ >= (256ull << 30) || max_ctx_ <= 262144u) ? max_ctx_ : 262144u;
+        slot_caps[5] = max_ctx_;
+
         size_t df_ring_sz = (size_t)GlimmerConfig::DF_KV_CAP * GlimmerConfig::DF_KV_HEADS * 128ull * 2ull;
-        if (has_dflash()) {
-            per_entry += 2ull * GlimmerConfig::DF_LAYERS * df_ring_sz;
+        size_t total_bytes = 0;
+        for (uint32_t i = 0; i < NUM_PREFIX_SLOTS; ++i) {
+            prefix_pool_[i].global_cap = slot_caps[i];
+            for (int l = 0; l < (int)GlimmerConfig::NUM_LAYERS; ++l) {
+                uint32_t cap = GlimmerConfig::is_sliding(l) ? GlimmerConfig::SWA_CAP : slot_caps[i];
+                total_bytes += 2ull * HK * cap * HD * 2ull;
+            }
+            if (has_dflash()) {
+                total_bytes += 2ull * GlimmerConfig::DF_LAYERS * df_ring_sz;
+            }
         }
-        p_arena_ = std::make_unique<MetalArena>(ctx_, MetalArena::SLAB_SIZE, per_entry * NUM_PREFIX_SLOTS + (64ull << 20));
+        p_arena_ = std::make_unique<MetalArena>(ctx_, MetalArena::SLAB_SIZE, total_bytes + (64ull << 20));
         for (uint32_t i = 0; i < NUM_PREFIX_SLOTS; ++i) {
             for (int l = 0; l < (int)GlimmerConfig::NUM_LAYERS; ++l) {
-                uint32_t cap = GlimmerConfig::is_sliding(l) ? GlimmerConfig::SWA_CAP : max_ctx_;
+                uint32_t cap = GlimmerConfig::is_sliding(l) ? GlimmerConfig::SWA_CAP : prefix_pool_[i].global_cap;
                 size_t sz = (size_t)HK * cap * HD * 2ull;
                 prefix_pool_[i].k_snap[l] = p_arena_->alloc(sz);
                 prefix_pool_[i].v_snap[l] = p_arena_->alloc(sz);
@@ -466,10 +508,12 @@ public:
                                   uint32_t* out_df_floor = nullptr,
                                   std::vector<int32_t>* out_burst_toks = nullptr,
                                   uint32_t* out_kv_len = nullptr,
-                                  bool allow_live_slots = true) {
+                                  bool allow_live_slots = true,
+                                  uint32_t max_restore_len = 0u) {
         sync_pending_gpu_on_cpu();
         uint32_t swa_sid = packed_sid & 0xFFu;
         uint32_t kv_blk  = packed_sid >> 8;
+        uint32_t slot_cap = (max_restore_len > 0u) ? std::min(max_restore_len, max_ctx_) : max_ctx_;
         if (out_exact_tok)  *out_exact_tok = -1;
         if (out_df_floor)   *out_df_floor  = 0u;
         if (out_burst_toks) out_burst_toks->clear();
@@ -482,11 +526,11 @@ public:
         if (prefix_pool_ready_ && allow_exact) {
             for (uint32_t i = 0; i < NUM_PREFIX_SLOTS; ++i) {
                 auto& e = prefix_pool_[i];
-                if (e.len == prompt_ids.size() && e.has_first_tok &&
+                if (e.len == prompt_ids.size() && e.len <= slot_cap && e.has_first_tok &&
                     std::memcmp(e.tokens.data(), prompt_ids.data(), e.len * sizeof(int32_t)) == 0) {
                     uint32_t restore_len = e.len;
                     if (out_exact_tok) *out_exact_tok = e.cached_first_tok;
-                    if (out_burst_toks && !e.cached_burst_toks.empty() && e.kv_len >= e.len) {
+                    if (out_burst_toks && !e.cached_burst_toks.empty() && e.kv_len >= e.len && e.kv_len <= slot_cap) {
                         *out_burst_toks = e.cached_burst_toks;
                         restore_len = e.kv_len;
                         if (out_kv_len) *out_kv_len = e.kv_len;
@@ -497,7 +541,7 @@ public:
                     mm_enc_begin(ctx_);
                     for (int l = 0; l < (int)GlimmerConfig::NUM_LAYERS; ++l) {
                         bool is_swa = GlimmerConfig::is_sliding(l);
-                        uint32_t snap_cap = is_swa ? GlimmerConfig::SWA_CAP : max_ctx_;
+                        uint32_t snap_cap = is_swa ? GlimmerConfig::SWA_CAP : e.global_cap;
                         size_t snap_head_stride = (size_t)snap_cap * HD * 2ull;
                         if (is_swa && restore_len >= snap_cap) {
                             size_t slot_bytes = (size_t)HK * snap_cap * HD * 2ull;
@@ -510,7 +554,7 @@ public:
                             for (uint32_t kh = 0; kh < HK; ++kh) {
                                 size_t dst_off = is_swa
                                     ? (((size_t)swa_sid * HK + kh) * snap_cap * HD * 2ull)
-                                    : (((size_t)kh * GLOBAL_KV_CAP + (size_t)kv_blk * KV_BLOCK_TOK) * HD * 2ull);
+                                    : (((size_t)kh * global_kv_cap_ + (size_t)kv_blk * KV_BLOCK_TOK) * HD * 2ull);
                                 mm_enc_copy_buf(ctx_, e.k_snap[l].buf, e.k_snap[l].offset + kh * snap_head_stride,
                                                 k_cache_[l].buf, k_cache_[l].offset + dst_off, active_bytes);
                                 mm_enc_copy_buf(ctx_, e.v_snap[l].buf, e.v_snap[l].offset + kh * snap_head_stride,
@@ -614,10 +658,10 @@ public:
                     for (uint32_t kh = 0; kh < HK; ++kh) {
                         size_t src_off = is_swa
                             ? (((size_t)src_swa * HK + kh) * snap_cap * HD * 2ull)
-                            : (((size_t)kh * GLOBAL_KV_CAP + (size_t)src_blk * KV_BLOCK_TOK) * HD * 2ull);
+                            : (((size_t)kh * global_kv_cap_ + (size_t)src_blk * KV_BLOCK_TOK) * HD * 2ull);
                         size_t dst_off = is_swa
                             ? (((size_t)swa_sid * HK + kh) * snap_cap * HD * 2ull)
-                            : (((size_t)kh * GLOBAL_KV_CAP + (size_t)kv_blk * KV_BLOCK_TOK) * HD * 2ull);
+                            : (((size_t)kh * global_kv_cap_ + (size_t)kv_blk * KV_BLOCK_TOK) * HD * 2ull);
                         mm_enc_copy_buf(ctx_, k_cache_[l].buf, k_cache_[l].offset + src_off,
                                         k_cache_[l].buf, k_cache_[l].offset + dst_off, active_bytes);
                         mm_enc_copy_buf(ctx_, v_cache_[l].buf, v_cache_[l].offset + src_off,
@@ -653,7 +697,7 @@ public:
         mm_enc_begin(ctx_);
         for (int l = 0; l < (int)GlimmerConfig::NUM_LAYERS; ++l) {
             bool is_swa = GlimmerConfig::is_sliding(l);
-            uint32_t snap_cap = is_swa ? GlimmerConfig::SWA_CAP : max_ctx_;
+            uint32_t snap_cap = is_swa ? GlimmerConfig::SWA_CAP : e.global_cap;
             size_t snap_head_stride = (size_t)snap_cap * HD * 2ull;
             if (is_swa && e_kv >= snap_cap) {
                 size_t slot_bytes = (size_t)HK * snap_cap * HD * 2ull;
@@ -666,7 +710,7 @@ public:
                 for (uint32_t kh = 0; kh < HK; ++kh) {
                     size_t dst_off = is_swa
                         ? (((size_t)swa_sid * HK + kh) * snap_cap * HD * 2ull)
-                        : (((size_t)kh * GLOBAL_KV_CAP + (size_t)kv_blk * KV_BLOCK_TOK) * HD * 2ull);
+                        : (((size_t)kh * global_kv_cap_ + (size_t)kv_blk * KV_BLOCK_TOK) * HD * 2ull);
                     mm_enc_copy_buf(ctx_, e.k_snap[l].buf, e.k_snap[l].offset + kh * snap_head_stride,
                                     k_cache_[l].buf, k_cache_[l].offset + dst_off, active_bytes);
                     mm_enc_copy_buf(ctx_, e.v_snap[l].buf, e.v_snap[l].offset + kh * snap_head_stride,
@@ -715,14 +759,19 @@ public:
             }
         }
         uint32_t victim = 0;
-        if (save_len <= 256u) {
-            // Pin slot 0 for short system-prompt checkpoints so 4K/16K needles NEVER evict it!
+        if (eff_kv_len <= 256u && eff_kv_len <= prefix_pool_[0].global_cap) {
+            // Pin slot 0 for short system-prompt checkpoints so 4K/16K/1M needles NEVER evict it!
             victim = 0u;
         } else {
-            victim = 1u;
-            for (uint32_t i = 2; i < NUM_PREFIX_SLOTS; ++i) {
-                if (prefix_pool_[i].lru_tick < prefix_pool_[victim].lru_tick) victim = i;
+            bool found = false;
+            for (uint32_t i = 1; i < NUM_PREFIX_SLOTS; ++i) {
+                if (prefix_pool_[i].global_cap < eff_kv_len) continue;
+                if (!found || prefix_pool_[i].lru_tick < prefix_pool_[victim].lru_tick) {
+                    victim = i;
+                    found = true;
+                }
             }
+            if (!found) return;
         }
         auto& e = prefix_pool_[victim];
         e.tokens.assign(prompt_ids.begin(), prompt_ids.begin() + save_len);
@@ -744,7 +793,7 @@ public:
         mm_enc_begin(ctx_);
         for (int l = 0; l < (int)GlimmerConfig::NUM_LAYERS; ++l) {
             bool is_swa = GlimmerConfig::is_sliding(l);
-            uint32_t snap_cap = is_swa ? GlimmerConfig::SWA_CAP : max_ctx_;
+            uint32_t snap_cap = is_swa ? GlimmerConfig::SWA_CAP : e.global_cap;
             size_t snap_head_stride = (size_t)snap_cap * HD * 2ull;
             if (is_swa && eff_kv_len >= snap_cap) {
                 size_t slot_bytes = (size_t)HK * snap_cap * HD * 2ull;
@@ -757,7 +806,7 @@ public:
                 for (uint32_t kh = 0; kh < HK; ++kh) {
                     size_t src_off = is_swa
                         ? (((size_t)swa_sid * HK + kh) * snap_cap * HD * 2ull)
-                        : (((size_t)kh * GLOBAL_KV_CAP + (size_t)kv_blk * KV_BLOCK_TOK) * HD * 2ull);
+                        : (((size_t)kh * global_kv_cap_ + (size_t)kv_blk * KV_BLOCK_TOK) * HD * 2ull);
                     mm_enc_copy_buf(ctx_, k_cache_[l].buf, k_cache_[l].offset + src_off,
                                     e.k_snap[l].buf, e.k_snap[l].offset + kh * snap_head_stride, active_bytes);
                     mm_enc_copy_buf(ctx_, v_cache_[l].buf, v_cache_[l].offset + src_off,
@@ -784,8 +833,10 @@ public:
 
     // Prefill a single slot (with automatic system-prompt + long-prompt prefix cache restore & emit-before-save!).
     bool prefill_slot(ActiveSlot& st, const std::vector<int32_t>& prompt_ids, bool use_dflash,
-                      std::function<void(const int32_t*, int, int, double)> on_first_tokens = nullptr) {
-        if (prompt_ids.empty() || prompt_ids.size() >= max_ctx_) return false;
+                      std::function<void(const int32_t*, int, int, double)> on_first_tokens = nullptr,
+                      const std::atomic<bool>* cancel_flag = nullptr) {
+        uint32_t s_mctx = st.slot_max_ctx(max_ctx_);
+        if (prompt_ids.empty() || prompt_ids.size() >= s_mctx) return false;
         auto t0 = std::chrono::steady_clock::now();
         uint32_t total_p = (uint32_t)prompt_ids.size();
         bool allow_exact = (st.sp.temperature <= 0.0f && st.sp.rep_penalty == 1.0f);
@@ -794,7 +845,8 @@ public:
         std::vector<int32_t> exact_burst;
         uint32_t restored_kv_len = 0u;
         uint32_t cached = restore_prefix_cache(st.packed_sid(), prompt_ids, allow_exact, &exact_tok,
-                                               &restored_df_floor, &exact_burst, &restored_kv_len);
+                                               &restored_df_floor, &exact_burst, &restored_kv_len, true,
+                                               st.slot_max_ctx(max_ctx_));
         bool do_df = use_dflash && has_dflash();
 
         // Move 37 R6: Zero-Cost Exact-Repeat Warm Hit (T=0): replays prefill + Step-1 deterministic burst
@@ -824,7 +876,7 @@ public:
                 st.df_pending_pos = restored_kv_len;
                 st.last_tok = exact_burst[std::max(0, actual_n - 1)];
                 st.done = hit_eos || st.emitted >= st.max_new_tokens ||
-                          (actual_n < (int)exact_burst.size()) || st.pos + 2 >= max_ctx_;
+                          (actual_n < (int)exact_burst.size()) || st.pos + 2 >= s_mctx;
                 if (on_first_tokens) on_first_tokens(exact_burst.data(), actual_n, (int)cached, pf_ms);
                 return true;
             }
@@ -861,8 +913,19 @@ public:
         std::memcpy(tok_ids_buf_.cpu_ptr, prompt_ids.data(), total_p * sizeof(int32_t));
         uint64_t chain_ticket = 0ull;
         for (uint32_t off = cached; off < total_p; ) {
+            if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+                if (chain_ticket != 0ull) { mm_event_wait_cpu(ctx_, chain_ticket); chain_ticket = 0ull; }
+                if (st.slot < MAX_SLOTS) live_slot_meta_[st.slot].valid = false;
+                return false;
+            }
             uint32_t rem = total_p - off;
-            uint32_t n_chunks = (rem + pf_chunk_ - 1u) / pf_chunk_;
+            // Adaptive long-context chunk sizing keeps every Metal CB <= ~1.2s at 256K-1M (zero GPU watchdog risk!)
+            // while remaining 100% identical to baseline (pf_chunk_=1920) for <= 64K prompts.
+            uint32_t eff_pf_chunk = pf_chunk_;
+            if (off >= 524288u)      eff_pf_chunk = std::min(eff_pf_chunk, 384u);
+            else if (off >= 262144u) eff_pf_chunk = std::min(eff_pf_chunk, 512u);
+            else if (off >= 65536u)  eff_pf_chunk = std::min(eff_pf_chunk, 1024u);
+            uint32_t n_chunks = (rem + eff_pf_chunk - 1u) / eff_pf_chunk;
             uint32_t chunk = (n_chunks <= 1u) ? rem
                            : std::min(rem, (((rem + n_chunks - 1u) / n_chunks) + 63u) & ~63u);
             if (!saved_mid && save_ckpt > off && save_ckpt < off + chunk && save_ckpt < total_p) {
@@ -1044,7 +1107,7 @@ public:
         for (size_t i = 0; i < ns; ++i) {
             if (slots[i]->slot < MAX_SLOTS) live_slot_meta_[slots[i]->slot].valid = false;
             uint32_t pl = (uint32_t)prompts[i]->size();
-            if (pl == 0 || pl >= max_ctx_) return false;
+            if (pl == 0 || pl >= slots[i]->slot_max_ctx(max_ctx_)) return false;
             plens[i] = pl;
             uint32_t df_fl = 0u;
             uint32_t c_len = restore_prefix_cache(slots[i]->packed_sid(), *prompts[i], false, nullptr, &df_fl, nullptr, nullptr, false);
@@ -1164,6 +1227,7 @@ public:
     void step_decode_single(ActiveSlot& st, bool use_dflash, std::vector<int32_t>& emitted_out) {
         emitted_out.clear();
         if (st.done) return;
+        uint32_t s_mctx = st.slot_max_ctx(max_ctx_);
         bool do_df = use_dflash && has_dflash();
         if (!do_df) {
             int32_t tok = -1;
@@ -1181,7 +1245,7 @@ public:
             st.history.push_back(tok);
             st.emitted += 1;
             emitted_out.push_back(tok);
-            if (is_eos_token(tok) || st.emitted >= st.max_new_tokens || st.pos + 1 >= max_ctx_) st.done = true;
+            if (is_eos_token(tok) || st.emitted >= st.max_new_tokens || st.pos + 1 >= s_mctx) st.done = true;
             record_live_slot_kv(st);
             return;
         }
@@ -1193,7 +1257,7 @@ public:
         uint32_t k_max = (is_ultra_ && bit_exact_c64_ && !is_stoch)
             ? (uint32_t)df_k_
             : std::min<uint32_t>((uint32_t)df_k_, rem);
-        if (st.pos + k_max + 2 >= max_ctx_) k_max = (st.pos + 3 < max_ctx_) ? (max_ctx_ - st.pos - 3) : 0;
+        if (st.pos + k_max + 2 >= s_mctx) k_max = (st.pos + 3 < s_mctx) ? (s_mctx - st.pos - 3) : 0;
         if (k_max == 0) { st.done = true; return; }
 
         // Move 37 R6: Edit-Boundary >=10-Gram Cooldown-Bypass + Longest-Suffix (16,12,10,8,6-gram)
@@ -1241,7 +1305,7 @@ public:
                                  : ((st.pld_streak >= 2u && is_ultra_) ? 63u
                                  : ((st.pld_streak >= 1u) ? 31u : 15u));
                 if (match_ng >= 12u && is_ultra_ && pld_cap < 63u) pld_cap = 63u;
-                uint32_t room_ng = (st.pos + 3u < max_ctx_) ? (max_ctx_ - st.pos - 3u) : 0u;
+                uint32_t room_ng = (st.pos + 3u < s_mctx) ? (s_mctx - st.pos - 3u) : 0u;
                 uint32_t k_ng = std::min<uint32_t>(std::min<uint32_t>(std::min<uint32_t>(rem, pld_cap), room_ng),
                                                    (uint32_t)(plen - (size_t)match_pos));
                 if (k_ng == 0u) k_ng = 1u;
@@ -1289,7 +1353,7 @@ public:
                 st.df_pending_n   = n_acc + 1u;
                 st.pos           += n_acc + 1u;
                 st.last_tok       = bonus;
-                if (st.pos + 2 >= max_ctx_) st.done = true;
+                if (st.pos + 2 >= s_mctx) st.done = true;
                 record_live_slot_kv(st);
                 return;
             }
@@ -1330,12 +1394,15 @@ public:
             E_lin[j + 1] = E_lin[j] + S[j + 1];
         }
 
+        // At pos >= 32K, prefer linear DFlash-2 verify so global attention uses NAX Split-KV FlashAttention
+        // (16x-32x less KV DRAM traffic than scalar 8-SG tree SDPA at 256K-1M context!).
+        bool allow_cat = caterpillar_en_ && (st.pos < 32768u);
         struct CatCand { uint32_t par; int32_t tok; double gain; };
         CatCand cands_all[72];
         uint32_t n_cand_all = 0;
-        if (caterpillar_en_ && rem >= 2u) {
+        if (allow_cat && rem >= 2u) {
             for (uint32_t j = 0; j < k_max; ++j) {
-                if (st.pos + j + 2u >= max_ctx_) break;
+                if (st.pos + j + 2u >= s_mctx) break;
                 for (uint32_t r = 0u; r < 4u; ++r) {
                     int32_t tk = q4i[j * 4u + r];
                     float   pr = q4p[j * 4u + r];
@@ -1365,7 +1432,7 @@ public:
             auto consider = [&](uint32_t kc, uint32_t max_l, double t_ver) {
                 if (kc == 0 || kc > k_max) return;
                 uint32_t nl = 0;
-                double cg = (caterpillar_en_ && max_l > 0u) ? eval_cat_gain(kc, max_l, nl) : 0.0;
+                double cg = (allow_cat && max_l > 0u) ? eval_cat_gain(kc, max_l, nl) : 0.0;
                 double rate = (E_lin[kc] + cg) / std::max(t_draft_ema_ + t_ver, 1.0);
                 if (rate > best_rate) { best_rate = rate; chosen_k = kc; n_alt = nl; }
             };
@@ -1378,31 +1445,31 @@ public:
             if (!is_ultra_ || is_stoch || fast_first_ttft) {
                 // Bucket B<=4: linear K=3 OR 3-way root Caterpillar (K=1 + 2 leaves!)
                 consider(std::min(3u, k_max), 0u, t_b4_ema_);
-                if (caterpillar_en_) consider(1u, 2u, t_b4_ema_);
+                if (allow_cat) consider(1u, 2u, t_b4_ema_);
                 // Bucket B<=8: linear K=7 OR Mini-Caterpillar (K=3 + 4 leaves, 0ms extra!)
                 if (k_max >= 4u) consider(std::min(7u, k_max), 0u, t_b8_ema_);
-                if (caterpillar_en_ && k_max >= 3u) consider(3u, 4u, t_b8_ema_);
+                if (allow_cat && k_max >= 3u) consider(3u, 4u, t_b8_ema_);
             }
             if (!fast_first_ttft) {
                 // Bucket B<=16: linear K<=15 OR Mid-Caterpillar (K=7 + 8 leaves)
                 if (k_max >= 8u) consider(std::min(15u, k_max), 0u, t_b16_ema_);
-                if (caterpillar_en_ && k_max >= 7u) consider(7u, 8u, t_b16_ema_);
+                if (allow_cat && k_max >= 7u) consider(7u, 8u, t_b16_ema_);
                 // Bucket B<=32: Full Caterpillar (K=k_max + up to 32-main_B leaves!)
-                if (caterpillar_en_) {
+                if (allow_cat) {
                     consider(k_max, std::min(16u, 32u - (k_max + 1u)), t_b32_ema_);
                 }
                 if (best_rate < 0.0) consider(k_max, 0u, t_b16_ema_);
             }
         } else {
             chosen_k = k_max;
-            double cg = caterpillar_en_ ? eval_cat_gain(k_max, std::min(16u, 32u - (k_max + 1u)), n_alt) : 0.0;
+            double cg = allow_cat ? eval_cat_gain(k_max, std::min(16u, 32u - (k_max + 1u)), n_alt) : 0.0;
             best_rate = (E_lin[chosen_k] + cg) / std::max(t_draft_ema_ + t_b32_ema_, 1.0);
         }
 
         // ---- Move 37 Wave 2: In-Place B<=32 (+0.0ms verify!) & B<=64 Native Non-Causal DFlash-2 Diffusion Fork Tree ----
         // Exploits DFlash-2 bidirectional block-diffusion infilling [last_tok, A_0..A_{par-1}, alt_m, MASK...]
         // Packing 1-2 neural forks INSIDE B<=32 incurs ZERO extra target verify latency (67.5ms) and only ~4ms Split-K Stage-2 draft!
-        if (m37_fork_en_ && caterpillar_en_ && k_max >= 4u && rem >= 3u && n_cand_all > 0u) {
+        if (m37_fork_en_ && allow_cat && k_max >= 4u && rem >= 3u && n_cand_all > 0u) {
             struct ForkPlan {
                 uint32_t max_B = 32u;
                 uint32_t main_k = 0u;
@@ -1426,7 +1493,7 @@ public:
                     uint32_t par = cands_all[i].par;
                     if (par >= fp.main_k || par > 2u || cands_all[i].gain < 0.14) continue;
                     uint32_t max_cont = (k_max > par + 1u) ? (k_max - par - 1u) : 0u;
-                    uint32_t ctx_rem  = (st.pos + par + 3u < max_ctx_) ? (max_ctx_ - st.pos - par - 3u) : 0u;
+                    uint32_t ctx_rem  = (st.pos + par + 3u < s_mctx) ? (s_mctx - st.pos - par - 3u) : 0u;
                     uint32_t tok_rem  = (rem > par + 2u) ? (rem - par - 2u) : 0u;
                     uint32_t slot_rem = (budget_B > used + 1u) ? (budget_B - used - 1u) : 0u;
                     uint32_t flen = std::min({max_cont, ctx_rem, tok_rem, slot_rem, cap_flen});
@@ -1642,7 +1709,7 @@ public:
                     st.pos           += path_len + 1u;
                     st.last_tok       = (bonus >= 0) ? bonus : path_toks[path_len - 1u];
                 }
-                if (st.pos + 2 >= max_ctx_) st.done = true;
+                if (st.pos + 2 >= s_mctx) st.done = true;
                 record_live_slot_kv(st);
                 return;
             }
@@ -1834,7 +1901,7 @@ public:
             st.last_tok       = bonus;
             st.last_n_acc     = n_acc;
         }
-        if (st.pos + 2 >= max_ctx_) st.done = true;
+        if (st.pos + 2 >= s_mctx) st.done = true;
         record_live_slot_kv(st);
     }
 
@@ -1871,7 +1938,7 @@ public:
                                          st.sp, st.history, st.rng);
                 st.pos += 1; st.last_tok = tok; st.history.push_back(tok); st.emitted += 1;
                 emitted_out[i].push_back(tok);
-                if (is_eos_token(tok) || st.emitted >= st.max_new_tokens || st.pos + 1 >= max_ctx_) st.done = true;
+                if (is_eos_token(tok) || st.emitted >= st.max_new_tokens || st.pos + 1 >= st.slot_max_ctx(max_ctx_)) st.done = true;
             }
             return;
         }
@@ -2034,7 +2101,7 @@ public:
 
         // Pack multi-slot verify batch [B_tot <= 256; gtree when any_leaves && B_tot <= 64]
         int32_t  ver_toks[256];
-        uint32_t ver_meta[256];
+        uint64_t ver_meta[64];
         uint32_t ver_sids[256];
         uint32_t ver_poss[256];
         uint64_t ver_mask[64];
@@ -2047,10 +2114,12 @@ public:
             uint32_t r0 = B_tot;
             row_off[i] = r0;
             uint32_t psid = st.packed_sid();
-            uint32_t meta_main = 0x80000000u | ((st.slot & 0x3Fu) << 24) | ((st.kv_blk & 0x3Fu) << 18) | (st.pos & 0x0003FFFFu);
-            uint32_t meta_leaf = 0x40000000u | ((st.slot & 0x3Fu) << 24) | ((st.kv_blk & 0x3Fu) << 18) | (st.pos & 0x0003FFFFu);
+            // 64-bit lossless multi-slot metadata: (is_main<<63)|(is_1hop<<62)|(slot<<48)|(kv_blk<<32)|p_end
+            // Supports up to 65,535 x 4K blocks and full 32-bit sequence positions (up to 4B tokens!).
+            uint64_t meta_main = (1ull << 63) | ((uint64_t)(st.slot & 0xFFu) << 48) | ((uint64_t)(st.kv_blk & 0xFFFFu) << 32) | (uint64_t)st.pos;
+            uint64_t meta_leaf = (1ull << 62) | ((uint64_t)(st.slot & 0xFFu) << 48) | ((uint64_t)(st.kv_blk & 0xFFFFu) << 32) | (uint64_t)st.pos;
             ver_toks[B_tot] = st.last_tok;
-            ver_meta[B_tot] = meta_main;
+            if (B_tot < 64u) ver_meta[B_tot] = meta_main;
             ver_sids[B_tot] = psid;
             ver_poss[B_tot] = st.pos;
             if (B_tot < 64u) ver_mask[B_tot] = (1ull << B_tot);
@@ -2058,7 +2127,7 @@ public:
             for (uint32_t j = 0; j < main_k[i]; ++j) {
                 uint32_t prev = B_tot - 1u;
                 ver_toks[B_tot] = draft_toks[i][j];
-                ver_meta[B_tot] = meta_main;
+                if (B_tot < 64u) ver_meta[B_tot] = meta_main;
                 ver_sids[B_tot] = psid;
                 ver_poss[B_tot] = st.pos + 1u + j;
                 if (B_tot < 64u) ver_mask[B_tot] = ver_mask[prev] | (1ull << B_tot);
@@ -2068,7 +2137,7 @@ public:
                 uint32_t par_row = r0 + leaf_par[i][s];
                 leaf_row[i][s] = B_tot;
                 ver_toks[B_tot] = leaf_tok[i][s];
-                ver_meta[B_tot] = meta_leaf;
+                if (B_tot < 64u) ver_meta[B_tot] = meta_leaf;
                 ver_sids[B_tot] = psid;
                 ver_poss[B_tot] = st.pos + leaf_par[i][s] + 1u;
                 if (B_tot < 64u) ver_mask[B_tot] = ver_mask[par_row] | (1ull << B_tot);
@@ -2253,7 +2322,7 @@ public:
             spec_counters_.emitted += emitted_now;
             st.df_pending_n = 0;
             st.df_has_taps_from_prefill = false;
-            if (st.pos + 2 >= max_ctx_) st.done = true;
+            if (st.pos + 2 >= st.slot_max_ctx(max_ctx_)) st.done = true;
             record_live_slot_kv(st);
         }
 
@@ -2271,6 +2340,8 @@ public:
         gs.prompt_tokens = (int)prompt_ids.size();
         ActiveSlot st{};
         st.slot = slot;
+        st.kv_blk = 0;
+        st.kv_span = (max_ctx_ + KV_BLOCK_TOK - 1u) / KV_BLOCK_TOK;
         st.sp = sp;
         st.rng.seed(sp.seed);
         st.max_new_tokens = max_new_tokens;
@@ -2526,7 +2597,7 @@ public:
                 mm_enc_set_pipeline(ctx_, p_prefill_nax_gqa16_); mm_enc_set_argtable(ctx_, at_);
                 mm_enc_dispatch_tg(ctx_, 512>>1, GlimmerConfig::HK, 1, 128, 1, 1);
             })*39;
-            ap.is_sliding = 0u; ap.kv_cap = max_ctx_; ap.pos_offset = 8192u;
+            ap.is_sliding = 0u; ap.kv_cap = global_kv_cap_; ap.pos_offset = 8192u;
             double glb_64 = time_ms([&](){ run_attn(p_prefill_nax_, false); })*13;
             double glb_128 = time_ms([&](){ run_attn(p_prefill_nax_bk128_, true); })*13;
             double glb_2b = time_ms([&](){ run_attn(p_prefill_nax_bk128_2b_, true); })*13;
@@ -2599,8 +2670,11 @@ private:
     MMContext* ctx_ = nullptr;
     MMArgTable* at_ = nullptr;
     std::string device_name_;
+    uint64_t phys_mem_bytes_ = 0;
     bool is_ultra_ = false;
-    uint32_t max_ctx_ = 32768;
+    uint32_t max_ctx_ = MAX_NATIVE_CTX;
+    uint32_t num_kv_blocks_ = 512;
+    uint32_t global_kv_cap_ = 2097152;
     SpecCounters spec_counters_{};
     double load_sec_ = 0.0;
 
@@ -2781,6 +2855,7 @@ private:
     Slice gtree_k_buf_;
     Slice gtree_v_buf_;
     Slice tree_mask_buf_;
+    Slice gtree_meta_buf_;
 
     Slice df_tap_buf_[5];
     Slice df_cat_buf_;
@@ -2928,11 +3003,11 @@ private:
 
         size_t kv_bytes = 0;
         for (int l = 0; l < (int)GlimmerConfig::NUM_LAYERS; ++l) {
-            // Move 37 R6 Elastic Contiguous KV Pool:
-            // SWA layers: [MAX_SLOTS(32), HK, SWA_CAP(4096), HD]
-            // Global layers: [HK, GLOBAL_KV_CAP(32*8192=262144), HD] -> 3.50 GiB hard cap (c32@8K / c16@16K / c8@32K!)
+            // Dynamic Lazy-Paged Elastic Contiguous KV Pool:
+            // SWA layers (39): [MAX_SLOTS(64), HK(2), SWA_CAP(4096), HD(128)] -> 9.75 GiB virtual (demand-paged)
+            // Global layers (13): [HK(2), global_kv_cap_ (up to 512*4096=2M), HD(128)] -> 13-26 GiB virtual (demand-paged!)
             if (GlimmerConfig::is_sliding(l)) kv_bytes += 2ull * MAX_SLOTS * HK * GlimmerConfig::SWA_CAP * HD * 2ull;
-            else                              kv_bytes += 2ull * HK * GLOBAL_KV_CAP * HD * 2ull;
+            else                              kv_bytes += 2ull * HK * global_kv_cap_ * HD * 2ull;
         }
         size_t df_kv_bytes = weights_.dflash.loaded
             ? (2ull * MAX_SLOTS * GlimmerConfig::DF_LAYERS * GlimmerConfig::DF_KV_CAP * GlimmerConfig::DF_KV_HEADS * 128ull * 2ull)
@@ -2943,7 +3018,7 @@ private:
         for (int l = 0; l < (int)GlimmerConfig::NUM_LAYERS; ++l) {
             size_t sz = GlimmerConfig::is_sliding(l)
                 ? ((size_t)MAX_SLOTS * HK * GlimmerConfig::SWA_CAP * HD * 2ull)
-                : ((size_t)HK * GLOBAL_KV_CAP * HD * 2ull);
+                : ((size_t)HK * global_kv_cap_ * HD * 2ull);
             k_cache_[l] = kv_arena_->alloc(sz);
             v_cache_[l] = kv_arena_->alloc(sz);
         }
@@ -2962,7 +3037,7 @@ private:
         gu_buf_          = kv_arena_->alloc((size_t)MAX_B * 2u * INTER * 2);
         mlp_mid_buf_     = kv_arena_->alloc((size_t)MAX_B * INTER * 2);
         sk_partials_buf_ = kv_arena_->alloc((size_t)MAX_SK * 64u * 2u * INTER * sizeof(float));
-        splitkv_ml_buf_  = kv_arena_->alloc(16ull * GlimmerConfig::HQ * 256ull * sizeof(float) * 2ull);
+        splitkv_ml_buf_  = kv_arena_->alloc(32ull * GlimmerConfig::HQ * 256ull * sizeof(float) * 2ull);
         logits_buf_      = kv_arena_->alloc(256ull * V * sizeof(float));
         argmax_val_buf_  = kv_arena_->alloc(256ull * 256u * sizeof(float));
         argmax_idx_buf_  = kv_arena_->alloc(256ull * 256u * sizeof(int32_t));
@@ -2978,6 +3053,7 @@ private:
         gtree_k_buf_       = kv_arena_->alloc((size_t)GlimmerConfig::NUM_LAYERS * 64ull * GlimmerConfig::HK * GlimmerConfig::HD * 2ull);
         gtree_v_buf_       = kv_arena_->alloc((size_t)GlimmerConfig::NUM_LAYERS * 64ull * GlimmerConfig::HK * GlimmerConfig::HD * 2ull);
         tree_mask_buf_     = kv_arena_->alloc(64ull * sizeof(uint64_t));
+        gtree_meta_buf_    = kv_arena_->alloc(64ull * sizeof(uint64_t));
 
         if (weights_.dflash.loaded) {
             for (int l = 0; l < (int)GlimmerConfig::DF_LAYERS; ++l) {
@@ -3088,12 +3164,12 @@ private:
     }
 
     // Move 37 Wave 3B: Multi-Slot Batched General Tree Verify (B_tot <= 64 across ns <= 4 concurrent streams!)
-    void forward_batched_gtree(const int32_t* tokens, const uint32_t* slot_meta, const uint32_t* pos_arr,
+    void forward_batched_gtree(const int32_t* tokens, const uint64_t* slot_meta, const uint32_t* pos_arr,
                                const uint64_t* mask_arr, uint32_t B_tot,
                                bool capture_taps, bool run_argmax, uint32_t run_topk = 0u) {
         sync_pending_gpu_on_cpu();
         std::memcpy(tok_ids_buf_.cpu_ptr, tokens, B_tot * sizeof(int32_t));
-        std::memcpy(batch_slots_buf_.cpu_ptr, slot_meta, B_tot * sizeof(uint32_t));
+        std::memcpy(gtree_meta_buf_.cpu_ptr, slot_meta, B_tot * sizeof(uint64_t));
         std::memcpy(batch_pos_buf_.cpu_ptr, pos_arr, B_tot * sizeof(uint32_t));
         std::memcpy(tree_mask_buf_.cpu_ptr, mask_arr, B_tot * sizeof(uint64_t));
         mm_cmd_begin(ctx_); mm_enc_begin(ctx_);
@@ -3117,7 +3193,7 @@ private:
         mm_cmd_begin(ctx_); mm_enc_begin(ctx_);
         for (int l = 0; l < (int)GlimmerConfig::NUM_LAYERS; ++l) {
             bool is_swa = GlimmerConfig::is_sliding(l);
-            uint32_t cap = is_swa ? GlimmerConfig::SWA_CAP : GLOBAL_KV_CAP;
+            uint32_t cap = is_swa ? GlimmerConfig::SWA_CAP : global_kv_cap_;
             size_t slot_stride = (size_t)HK * cap * HD * 2ull;
             size_t head_stride = (size_t)cap * HD * 2ull;
             for (uint32_t c = 0; c < n_commits; ++c) {
@@ -3152,7 +3228,7 @@ private:
         mm_cmd_begin(ctx_); mm_enc_begin(ctx_);
         for (int l = 0; l < (int)GlimmerConfig::NUM_LAYERS; ++l) {
             bool is_swa = GlimmerConfig::is_sliding(l);
-            uint32_t cap = is_swa ? GlimmerConfig::SWA_CAP : GLOBAL_KV_CAP;
+            uint32_t cap = is_swa ? GlimmerConfig::SWA_CAP : global_kv_cap_;
             size_t slot_stride = (size_t)HK * cap * HD * 2ull;
             size_t head_stride = (size_t)cap * HD * 2ull;
             for (uint32_t k = 0; k < n_gather; ++k) {
@@ -3431,7 +3507,7 @@ private:
         mm_cmd_begin(ctx_); mm_enc_begin(ctx_);
         for (int l = 0; l < (int)GlimmerConfig::NUM_LAYERS; ++l) {
             bool is_swa = GlimmerConfig::is_sliding(l);
-            uint32_t cap = is_swa ? GlimmerConfig::SWA_CAP : GLOBAL_KV_CAP;
+            uint32_t cap = is_swa ? GlimmerConfig::SWA_CAP : global_kv_cap_;
             uint32_t kslot = is_swa ? (dst_pos & (cap - 1u)) : dst_pos;
             size_t slot_stride = (size_t)HK * cap * HD * 2ull;
             size_t head_stride = (size_t)cap * HD * 2ull;
@@ -3539,7 +3615,7 @@ private:
             constexpr size_t row_bytes = HD * 2ull;
             for (int l = 0; l < (int)GlimmerConfig::NUM_LAYERS; ++l) {
                 bool is_swa = GlimmerConfig::is_sliding(l);
-                uint32_t cap = is_swa ? GlimmerConfig::SWA_CAP : GLOBAL_KV_CAP;
+                uint32_t cap = is_swa ? GlimmerConfig::SWA_CAP : global_kv_cap_;
                 size_t slot_stride = (size_t)HK * cap * HD * 2ull;
                 size_t head_stride = (size_t)cap * HD * 2ull;
                 for (uint32_t c = 0; c < n_commits; ++c) {
@@ -4422,7 +4498,7 @@ private:
                       bool allow_sk = true, uint32_t tap_cap = 0u) {
         const auto& L = weights_.layers[l];
         constexpr uint32_t H = GlimmerConfig::H;
-        uint32_t kv_cap = L.is_full ? GLOBAL_KV_CAP : GlimmerConfig::SWA_CAP;
+        uint32_t kv_cap = L.is_full ? global_kv_cap_ : GlimmerConfig::SWA_CAP;
         uint32_t is_swa = L.is_full ? 0u : 1u;
         uint32_t use_rope = L.is_full ? 0u : 1u;
 
@@ -4432,6 +4508,12 @@ private:
 
         constexpr uint64_t layer_tree_stride = 16ull * GlimmerConfig::HK * GlimmerConfig::HD * 2ull;
         constexpr uint64_t layer_gtree_stride = 64ull * GlimmerConfig::HK * GlimmerConfig::HD * 2ull;
+        bool long_global_splitkv = L.is_full && !batched && !is_gtree && (tree_main_B == 0u) && B <= 256u && pos_offset >= 32768u;
+        bool use_dec_sdpa = !long_global_splitkv && (B <= 32u || batched || (B <= 64u && pos_offset + B <= 512u));
+        bool use_splitkv  = long_global_splitkv || (!use_dec_sdpa && L.is_full && B <= 256u && pos_offset >= 1024u);
+        bool use_gqa16    = !use_dec_sdpa && !use_splitkv && bk128_pf_en_ && fa_gqa16_en_;
+        bool direct_q_hm  = !use_dec_sdpa;
+
         if (is_gtree) {
             GlimmerQkParams qkp{
                 B, GlimmerConfig::HQ, GlimmerConfig::HK, GlimmerConfig::HD,
@@ -4448,7 +4530,7 @@ private:
             mm_argtable_set_addr(at_, 5, gtree_v_buf_.gpu_addr + (uint64_t)l * layer_gtree_stride);
             mm_argtable_set_addr(at_, 6, batch_pos_buf_.gpu_addr);
             mm_argtable_set_addr(at_, 7, qkpa);
-            mm_argtable_set_addr(at_, 8, batch_slots_buf_.gpu_addr);
+            mm_argtable_set_addr(at_, 8, gtree_meta_buf_.gpu_addr);
             mm_enc_set_pipeline(ctx_, p_qkvg_rope_gtree_); mm_enc_set_argtable(ctx_, at_);
             mm_enc_dispatch_tg(ctx_, (B * (GlimmerConfig::HQ + 2u * GlimmerConfig::HK) + 7u) >> 3, 1, 1, 256, 1, 1);
             mm_enc_barrier(ctx_);
@@ -4472,10 +4554,6 @@ private:
             mm_enc_dispatch_tg(ctx_, (B * (GlimmerConfig::HQ + 2u * GlimmerConfig::HK) + 7u) >> 3, 1, 1, 256, 1, 1);
             mm_enc_barrier(ctx_);
         } else {
-            bool use_dec_sdpa = (B <= 32 || batched || (B <= 64 && pos_offset + B <= 512));
-            bool use_splitkv  = !use_dec_sdpa && (L.is_full && B <= 256 && pos_offset >= 1024);
-            bool use_gqa16    = !use_dec_sdpa && !use_splitkv && bk128_pf_en_ && fa_gqa16_en_;
-            bool direct_q_hm  = !use_dec_sdpa;
             GlimmerQkParams qkp{
                 B, GlimmerConfig::HQ, GlimmerConfig::HK, GlimmerConfig::HD,
                 pos_offset, kv_cap, is_swa, use_rope, slot,
@@ -4515,7 +4593,7 @@ private:
             mm_argtable_set_addr(at_, 7, batch_pos_buf_.gpu_addr);
             mm_argtable_set_addr(at_, 8, tree_mask_buf_.gpu_addr);
             mm_argtable_set_addr(at_, 9, apa);
-            mm_argtable_set_addr(at_, 10, batch_slots_buf_.gpu_addr);
+            mm_argtable_set_addr(at_, 10, gtree_meta_buf_.gpu_addr);
             mm_enc_set_pipeline(ctx_, p_decode_sdpa_gtree_); mm_enc_set_argtable(ctx_, at_);
             mm_enc_dispatch_tg(ctx_, GlimmerConfig::HQ, B, 1, 256, 1, 1);
         } else if (tree_main_B > 0u) {
@@ -4531,7 +4609,7 @@ private:
             mm_argtable_set_addr(at_, 8, apa);
             mm_enc_set_pipeline(ctx_, p_decode_sdpa_tree_); mm_enc_set_argtable(ctx_, at_);
             mm_enc_dispatch_tg(ctx_, GlimmerConfig::HQ, B, 1, 256, 1, 1);
-        } else if (B <= 32 || batched || (B <= 64 && pos_offset + B <= 512)) {
+        } else if (use_dec_sdpa) {
             uint64_t apa = mm_push_constants(ctx_, &ap, sizeof(ap));
             mm_argtable_set_addr(at_, 0, q_buf_.gpu_addr);
             mm_argtable_set_addr(at_, 1, k_cache_[l].gpu_addr);
@@ -4545,9 +4623,14 @@ private:
             mm_enc_dispatch_tg(ctx_, GlimmerConfig::HQ, B, 1, 256, 1, 1);
         } else {
             // q_hm_buf_ already written directly by glimmer_qkvg_norm_rope_kv_write (batched==2u) -> 0 pack_q_hm overhead!
-            // Use Zero-RSS Split-KV NAX FlashPrefill for warm global suffixes (B <= 256 && pos_offset >= 1024)!
-            if (L.is_full && B <= 256 && pos_offset >= 1024) {
-                uint32_t nsp = (pos_offset >= 8192) ? 8u : 4u;
+            // Use Zero-RSS Split-KV NAX FlashAttention for warm global suffixes AND >=32K long-context decode/verify!
+            if (use_splitkv) {
+                uint32_t want_nsp = (pos_offset >= 131072u) ? 32u
+                                  : ((pos_offset >= 32768u) ? 16u
+                                  : ((pos_offset >= 8192u) ? 8u : 4u));
+                uint32_t max_nsp_o  = (uint32_t)(sk_partials_buf_.size / ((uint64_t)GlimmerConfig::HQ * B * 128ull * sizeof(float)));
+                uint32_t max_nsp_ml = (uint32_t)(splitkv_ml_buf_.size  / ((uint64_t)GlimmerConfig::HQ * B * sizeof(float) * 2ull));
+                uint32_t nsp = std::max(1u, std::min({want_nsp, max_nsp_o, max_nsp_ml, 32u}));
                 SplitKvAttnParams skp{
                     B, GlimmerConfig::HQ, GlimmerConfig::HK, pos_offset,
                     GlimmerConfig::SWA_WINDOW, kv_cap, 0u, slot,

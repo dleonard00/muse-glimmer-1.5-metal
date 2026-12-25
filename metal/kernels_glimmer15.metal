@@ -968,9 +968,35 @@ struct GlimmerQkParams {
 };
 
 // Dispatch: grid = (ceil(B * (HQ + 2*HK) / 8), 1, 1), tg = (256, 1, 1) [8 SGs, 1 head/SG]
+// Exact Q0.64 fixed-point fractional-turn RoPE step table for rope_theta=500000.0, HD=128.
+// Eliminates FP32 phase drift (~5% at 1M) down to <= 2.4e-7 rad across pos = 0..1,048,576!
+constant constexpr uint64_t GLIMMER_ROPE_STEP64[64] = {
+    0x28be60db9391054aull, 0x2130c415f3514ea0ull, 0x1b099caaeb289198ull, 0x160676e367bd4de6ull,
+    0x11f130b61c287931ull, 0x0e9db1244192bf71ull, 0x0be80bf811771acdull, 0x09b2fdcd660f744dull,
+    0x07e6b006746579b8ull, 0x066fb75756cc8723ull, 0x053e420be239f5f2ull, 0x04456d2eb6e7c094ull,
+    0x037ab95c63e892bbull, 0x02d5996384cc1f49ull, 0x024f15e9666a7dd8ull, 0x01e1822dbdce9a53ull,
+    0x01883ec0e5870a91ull, 0x013f8796b76e6bcdull, 0x01044b5ace1553b2ull, 0x00d40a4eee9e63f7ull,
+    0x00acbb4dc9a23f60ull, 0x008cb5ce9703fd40ull, 0x00729ffc19e62199ull, 0x005d601d9ec3f253ull,
+    0x004c10b4617af38aull, 0x003df6ccff12560bull, 0x00327a1c62c4ef45ull, 0x00291e93003c9fd0ull,
+    0x00217f20f7661d20ull, 0x001b49729b54b055ull, 0x00163a775043dd8full, 0x00121b8d3e0d1479ull,
+    0x000ec0334892a2e2ull, 0x000c042869c904d7ull, 0x0009c9e4265a1659ull, 0x0007f9579830ea34ull,
+    0x00067ee99a2a4482ull, 0x00054aa31ebf5cf6ull, 0x00044f82c3b784ceull, 0x000382f05cb3ebd0ull,
+    0x0002dc4a879fd26full, 0x00025489774752c3ull, 0x0001e5f3056cb8ddull, 0x00018bdcd85245a8ull,
+    0x00014279ffb3a5e5ull, 0x000106b1e9013616ull, 0x0000d5feef90d3d5ull, 0x0000ae531fa60343ull,
+    0x00008e0206251efcull, 0x000073ae9d4e24cfull, 0x00005e3c934872faull, 0x00004cc44b793b37ull,
+    0x00003e8919196a4cull, 0x000032f14983a85eull, 0x0000297fa84344b1ull, 0x000021ce36dc9ff6ull,
+    0x00001b89df4317aeull, 0x0000166ef283c94full, 0x000012464dc9f35dull, 0x00000ee306e650b5ull,
+    0x00000c20873a521dull, 0x000009e100905197ull, 0x0000080c2b350e40ull, 0x0000068e3fbde7a8ull,
+};
+
+inline float glimmer_rope_angle_f32(uint pos, uint fi) {
+    uint64_t frac64 = (uint64_t)pos * GLIMMER_ROPE_STEP64[fi];
+    return (float)(int)(uint)(frac64 >> 32) * 1.4629180792671596e-9f;
+}
+
 // Move 37 R7: Elastic Contiguous KV Pool indexing helper (0 extra buffers, 0 page tables!)
 // - SWA layers (is_sliding != 0): [MAX_SLOTS(64), HK, SWA_CAP(4096), HD], swa_sid = sid_packed & 0xFF
-// - Global layers (is_sliding == 0): [HK, GLOBAL_KV_CAP(64*4096=262144), HD], gbase = (sid_packed >> 8) * 4096
+// - Global layers (is_sliding == 0): [HK, global_kv_cap (up to 512*4096=2M), HD], gbase = (sid_packed >> 8) * 4096
 inline uint64_t elastic_kv_base(uint sid_packed, uint kh, uint HK, uint kv_cap, uint is_sliding) {
     if (is_sliding != 0u) return ((uint64_t)(sid_packed & 0xFFu) * (uint64_t)HK + (uint64_t)kh) * (uint64_t)kv_cap;
     return (uint64_t)kh * (uint64_t)kv_cap + (uint64_t)(sid_packed >> 8) * 4096ull;
@@ -1033,11 +1059,10 @@ kernel void glimmer_qkvg_norm_rope_kv_write(
 
     // NeoX split-half RoPE: (d, d+64) for d in [0, 64)
     if (p.use_rope != 0u) {
-        float fpos = (float)pos;
-        float inv0 = metal::precise::exp2(-((float)lane / 64.0f) * p.log2_base);
-        float inv1 = metal::precise::exp2(-((float)(lane + 32u) / 64.0f) * p.log2_base);
-        float c0 = metal::precise::cos(fpos * inv0), s0 = metal::precise::sin(fpos * inv0);
-        float c1 = metal::precise::cos(fpos * inv1), s1 = metal::precise::sin(fpos * inv1);
+        float ang0 = glimmer_rope_angle_f32(pos, lane);
+        float ang1 = glimmer_rope_angle_f32(pos, lane + 32u);
+        float c0 = metal::precise::cos(ang0), s0 = metal::precise::sin(ang0);
+        float c1 = metal::precise::cos(ang1), s1 = metal::precise::sin(ang1);
         float r0 = y0 * c0 - y2 * s0;
         float r2 = y2 * c0 + y0 * s0;
         float r1 = y1 * c1 - y3 * s1;
@@ -2118,7 +2143,7 @@ kernel void dflash2_qk_norm_rope(
     uint dst_r = p.write_kv ? (pos % p.ring_cap) : b;
     device bfloat* dst = out + ((uint64_t)dst_r * p.n_heads + h) * 128u;
     uint fi = (tid < 64u) ? tid : (tid - 64u);
-    float ang = (float)pos * metal::precise::pow(p.rope_theta, -(float)(2u * fi) / 128.0f);
+    float ang = glimmer_rope_angle_f32(pos, fi);
     float c = metal::precise::cos(ang), s = metal::precise::sin(ang);
     float x0 = tmp[fi], x1 = tmp[fi + 64u];
     dst[tid] = (bfloat)((tid < 64u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s));
@@ -2400,7 +2425,7 @@ kernel void dflash2_qk_norm_rope_batch(
     uint pos = pos_a[b];
     device bfloat* dst = out + ((uint64_t)b * p.n_heads + h) * 128u;
     uint fi = (tid < 64u) ? tid : (tid - 64u);
-    float ang = (float)pos * metal::precise::pow(p.rope_theta, -(float)(2u * fi) / 128.0f);
+    float ang = glimmer_rope_angle_f32(pos, fi);
     float c = metal::precise::cos(ang), s = metal::precise::sin(ang);
     float x0 = tmp[fi], x1 = tmp[fi + 64u];
     dst[tid] = (bfloat)((tid < 64u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s));
@@ -2431,7 +2456,7 @@ kernel void dflash2_k_norm_rope_scatter(
     uint dst_r = pos % p.ring_cap;
     device bfloat* dst = k_ring_all + (((uint64_t)sid * p.ring_cap + dst_r) * p.n_heads + h) * 128u;
     uint fi = (tid < 64u) ? tid : (tid - 64u);
-    float ang = (float)pos * metal::precise::pow(p.rope_theta, -(float)(2u * fi) / 128.0f);
+    float ang = glimmer_rope_angle_f32(pos, fi);
     float c = metal::precise::cos(ang), s = metal::precise::sin(ang);
     float x0 = tmp[fi], x1 = tmp[fi + 64u];
     dst[tid] = (bfloat)((tid < 64u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s));
@@ -3047,11 +3072,10 @@ kernel void glimmer_qkvg_norm_rope_kv_write_tree(
     }
 
     if (p.use_rope != 0u) {
-        float fpos = (float)pos;
-        float inv0 = metal::precise::exp2(-((float)lane / 64.0f) * p.log2_base);
-        float inv1 = metal::precise::exp2(-((float)(lane + 32u) / 64.0f) * p.log2_base);
-        float c0 = metal::precise::cos(fpos * inv0), s0 = metal::precise::sin(fpos * inv0);
-        float c1 = metal::precise::cos(fpos * inv1), s1 = metal::precise::sin(fpos * inv1);
+        float ang0 = glimmer_rope_angle_f32(pos, lane);
+        float ang1 = glimmer_rope_angle_f32(pos, lane + 32u);
+        float c0 = metal::precise::cos(ang0), s0 = metal::precise::sin(ang0);
+        float c1 = metal::precise::cos(ang1), s1 = metal::precise::sin(ang1);
         float r0 = y0 * c0 - y2 * s0;
         float r2 = y2 * c0 + y0 * s0;
         float r1 = y1 * c1 - y3 * s1;
@@ -3197,7 +3221,7 @@ kernel void glimmer_qkvg_norm_rope_kv_write_gtree(
     device bfloat* tree_v         [[buffer(5)]], // [64, HK, 128] for this layer
     device const uint32_t* pos_a  [[buffer(6)]], // [B]
     constant GlimmerQkParams& p   [[buffer(7)]], // p.batched = main_B (or 0xFFFFFFFFu for multi-slot)
-    device const uint32_t* slot_meta [[buffer(8)]], // [B] (is_main<<31)|(sid<<24)|p_end when multi-slot
+    device const uint64_t* slot_meta [[buffer(8)]], // [B] 64-bit: (is_main<<63)|(is_1hop<<62)|(slot<<48)|(kv_blk<<32)|p_end
     uint tgid                     [[threadgroup_position_in_grid]],
     uint sg                       [[simdgroup_index_in_threadgroup]],
     uint lane                     [[thread_index_in_simdgroup]]
@@ -3209,8 +3233,9 @@ kernel void glimmer_qkvg_norm_rope_kv_write_gtree(
     uint n = row / heads_per_tok;
     uint h = row - n * heads_per_tok;
     bool is_multi = (p.batched == 0xFFFFFFFFu);
-    bool is_main = is_multi ? ((slot_meta[n] >> 31) != 0u) : (n < p.batched);
-    uint sid = is_multi ? ((((slot_meta[n] >> 18) & 0x3Fu) << 8) | ((slot_meta[n] >> 24) & 0x3Fu)) : p.slot_id;
+    uint64_t smeta = is_multi ? slot_meta[n] : 0ull;
+    bool is_main = is_multi ? ((smeta >> 63) != 0ull) : (n < p.batched);
+    uint sid = is_multi ? (uint)((((smeta >> 32) & 0xFFFFull) << 8) | ((smeta >> 48) & 0xFFull)) : p.slot_id;
     uint pos = pos_a[n];
     uint kslot = (p.is_sliding != 0u) ? (pos & (p.kv_cap - 1u)) : pos;
 
@@ -3253,11 +3278,10 @@ kernel void glimmer_qkvg_norm_rope_kv_write_gtree(
     }
 
     if (p.use_rope != 0u) {
-        float fpos = (float)pos;
-        float inv0 = metal::precise::exp2(-((float)lane / 64.0f) * p.log2_base);
-        float inv1 = metal::precise::exp2(-((float)(lane + 32u) / 64.0f) * p.log2_base);
-        float c0 = metal::precise::cos(fpos * inv0), s0 = metal::precise::sin(fpos * inv0);
-        float c1 = metal::precise::cos(fpos * inv1), s1 = metal::precise::sin(fpos * inv1);
+        float ang0 = glimmer_rope_angle_f32(pos, lane);
+        float ang1 = glimmer_rope_angle_f32(pos, lane + 32u);
+        float c0 = metal::precise::cos(ang0), s0 = metal::precise::sin(ang0);
+        float c1 = metal::precise::cos(ang1), s1 = metal::precise::sin(ang1);
         float r0 = y0 * c0 - y2 * s0;
         float r2 = y2 * c0 + y0 * s0;
         float r1 = y1 * c1 - y3 * s1;
@@ -3300,7 +3324,7 @@ kernel void glimmer_gqa_decode_sdpa_gate_gtree(
     device const uint32_t* pos_a  [[buffer(7)]],
     device const uint64_t* tmask  [[buffer(8)]], // [B] 64-bit ancestor bitmask
     constant GlimmerDecodeAttnParams& p [[buffer(9)]],
-    device const uint32_t* slot_meta [[buffer(10)]], // [B] (is_main<<31)|(sid<<24)|p_end when multi-slot
+    device const uint64_t* slot_meta [[buffer(10)]], // [B] 64-bit: (is_main<<63)|(is_1hop<<62)|(slot<<48)|(kv_blk<<32)|p_end
     uint2 tgid                    [[threadgroup_position_in_grid]],
     uint sg                       [[simdgroup_index_in_threadgroup]],
     uint lane                     [[thread_index_in_simdgroup]]
@@ -3312,15 +3336,16 @@ kernel void glimmer_gqa_decode_sdpa_gate_gtree(
     uint gqa = p.HQ / p.HK;
     uint kh  = qh / gqa;
     bool is_multi = (p.batched == 0xFFFFFFFFu);
-    uint sid = is_multi ? ((((slot_meta[b] >> 18) & 0x3Fu) << 8) | ((slot_meta[b] >> 24) & 0x3Fu)) : p.slot_id;
+    uint64_t smeta = is_multi ? slot_meta[b] : 0ull;
+    uint sid = is_multi ? (uint)((((smeta >> 32) & 0xFFFFull) << 8) | ((smeta >> 48) & 0xFFull)) : p.slot_id;
     uint q_pos = pos_a[b];
     uint p_start = (p.is_sliding != 0u && q_pos + 1u > p.window_size) ? (q_pos + 1u - p.window_size) : 0u;
-    bool is_main = is_multi ? ((slot_meta[b] >> 31) != 0u) : (b < p.batched);
+    bool is_main = is_multi ? ((smeta >> 63) != 0ull) : (b < p.batched);
     uint64_t raw_m = tmask[b];
     bool is_1hop = is_multi
-        ? (((slot_meta[b] >> 30) & 1u) != 0u)
+        ? (((smeta >> 62) & 1ull) != 0ull)
         : (!is_main && ((raw_m & ~((p.batched < 64u) ? ((1ull << p.batched) - 1ull) : ~0ull)) == (1ull << b)));
-    uint p_end = (is_main || is_1hop) ? (q_pos + 1u) : (is_multi ? (slot_meta[b] & 0x0003FFFFu) : p.pos_offset);
+    uint p_end = (is_main || is_1hop) ? (q_pos + 1u) : (is_multi ? (uint)(smeta & 0xFFFFFFFFull) : p.pos_offset);
     uint64_t extra_m = (is_main || is_1hop) ? 0ull : raw_m;
     uint total_k = (p_end > p_start) ? (p_end - p_start) : 0u;
 

@@ -29,7 +29,7 @@ int main(int argc, char** argv) {
     std::string mode = "golden";
     std::string ids_file = "";
     int max_tokens = 64;
-    uint32_t max_ctx = 32768;
+    uint32_t max_ctx = GlimmerEngine::MAX_NATIVE_CTX;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];

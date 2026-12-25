@@ -203,11 +203,12 @@ public:
             free(lbuf);
         }
         if (resp.empty()) { res.error = "empty tokenizer response"; return res; }
-        if (resp.find("\"error\"") != std::string::npos) {
+        if (resp.compare(0, 9, "{\"error\":") == 0) {
             res.error = resp;
             return res;
         }
 
+        // Scalar fields precede "ids" in tokenizer_helper output so find_val hits in the first ~200 bytes (O(1) even at 1M tokens!).
         auto find_val = [&](const char* key) -> size_t {
             std::string pat = std::string("\"") + key + "\"";
             size_t p = resp.find(pat);
@@ -219,19 +220,7 @@ public:
             return p;
         };
 
-        size_t p = find_val("ids");
-        if (p == std::string::npos || resp[p] != '[') { res.error = "missing ids"; return res; }
-        ++p;
-        while (p < resp.size()) {
-            BpeDetokenizer::skip_ws(resp, p);
-            if (p >= resp.size() || resp[p] == ']') break;
-            if (resp[p] == ',') { ++p; continue; }
-            char* endp = nullptr;
-            long v = std::strtol(resp.c_str() + p, &endp, 10);
-            if (!endp || endp == resp.c_str() + p) break;
-            res.ids.push_back((int32_t)v);
-            p = (size_t)(endp - resp.c_str());
-        }
+        size_t p = 0;
         if ((p = find_val("start_in_content")) != std::string::npos) res.start_in_content = (resp.compare(p, 4, "true") == 0);
         if ((p = find_val("stream")) != std::string::npos) res.stream = (resp.compare(p, 4, "true") == 0);
         if ((p = find_val("max_tokens")) != std::string::npos) res.max_tokens = std::max(1, (int)std::strtol(resp.c_str() + p, nullptr, 10));
@@ -261,6 +250,29 @@ public:
                 if (!BpeDetokenizer::parse_json_string(resp, p, st)) break;
                 if (!st.empty()) res.stop_strings.push_back(std::move(st));
             }
+        }
+        size_t ids_k = resp.rfind("\"ids\"");
+        p = std::string::npos;
+        if (ids_k != std::string::npos) {
+            size_t q = resp.find(':', ids_k + 5);
+            if (q != std::string::npos) {
+                ++q;
+                BpeDetokenizer::skip_ws(resp, q);
+                p = q;
+            }
+        }
+        if (p == std::string::npos || resp[p] != '[') { res.error = "missing ids"; return res; }
+        ++p;
+        if (resp.size() > p + 32) res.ids.reserve((resp.size() - p) / 6 + 16);
+        while (p < resp.size()) {
+            BpeDetokenizer::skip_ws(resp, p);
+            if (p >= resp.size() || resp[p] == ']') break;
+            if (resp[p] == ',') { ++p; continue; }
+            char* endp = nullptr;
+            long v = std::strtol(resp.c_str() + p, &endp, 10);
+            if (!endp || endp == resp.c_str() + p) break;
+            res.ids.push_back((int32_t)v);
+            p = (size_t)(endp - resp.c_str());
         }
         res.ok = !res.ids.empty();
         return res;
@@ -629,6 +641,16 @@ struct GenRequest {
         q.pop_front();
         return true;
     }
+
+    bool pop_event_for(StreamEvent& out, int timeout_ms) {
+        std::unique_lock<std::mutex> lk(q_mu);
+        if (!q_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&]() { return !q.empty(); })) {
+            return false;
+        }
+        out = q.front();
+        q.pop_front();
+        return true;
+    }
 };
 
 struct WorkerSlot {
@@ -652,41 +674,66 @@ public:
 
     std::map<uint32_t, WorkerSlot> active;
     std::vector<uint32_t> free_slots;
-    uint64_t free_blk_mask = ~0ull; // Move 37 R7: 64 x 4K Elastic Contiguous Global KV blocks (262,144 tok in 3.50 GiB!)
+    std::vector<uint8_t> blk_used_; // Dynamic Elastic Contiguous Global KV blocks (up to 512 x 4K = 2,097,152 tok!)
     std::thread worker_thread;
 
-    static uint32_t req_kv_span(uint32_t plen, int max_toks) {
-        uint64_t tot = (uint64_t)plen + (uint64_t)std::max(1, max_toks) + 16ull;
+    uint32_t req_kv_span(uint32_t plen, int max_toks) const {
+        uint32_t mctx = eng->max_ctx();
+        uint64_t tot = std::min<uint64_t>((uint64_t)mctx, (uint64_t)plen + (uint64_t)std::max(1, max_toks) + 16ull);
         uint32_t sp = (uint32_t)((tot + GlimmerEngine::KV_BLOCK_TOK - 1ull) / GlimmerEngine::KV_BLOCK_TOK);
-        return std::max(1u, std::min(8u, sp));
+        uint32_t max_sp = (mctx + GlimmerEngine::KV_BLOCK_TOK - 1u) / GlimmerEngine::KV_BLOCK_TOK;
+        return std::max(1u, std::min(max_sp, sp));
     }
 
     int alloc_blocks(uint32_t span) {
-        uint64_t pat = (span >= 64u) ? ~0ull : ((1ull << span) - 1ull);
-        for (uint32_t b = 0; b + span <= GlimmerEngine::NUM_KV_BLOCKS; ++b) {
-            uint64_t m = pat << b;
-            if ((free_blk_mask & m) == m) {
-                free_blk_mask &= ~m;
-                return (int)b;
+        uint32_t nblk = (uint32_t)blk_used_.size();
+        if (span == 0u || span > nblk) return -1;
+        // Pack short requests and solo long requests from block 0 upward (reuses already-faulted low pages -> minimal RSS);
+        // pack concurrent long requests top-down so they never fragment the low-block c1..c64 pool!
+        bool top_down = (!active.empty() && span > 8u);
+        if (!top_down) {
+            uint32_t run = 0;
+            for (uint32_t b = 0; b < nblk; ++b) {
+                if (!blk_used_[b]) {
+                    if (++run == span) {
+                        uint32_t base = b + 1u - span;
+                        for (uint32_t k = 0; k < span; ++k) blk_used_[base + k] = 1u;
+                        return (int)base;
+                    }
+                } else {
+                    run = 0;
+                }
+            }
+        } else {
+            uint32_t run = 0;
+            for (int64_t b = (int64_t)nblk - 1; b >= 0; --b) {
+                if (!blk_used_[(size_t)b]) {
+                    if (++run == span) {
+                        uint32_t base = (uint32_t)b;
+                        for (uint32_t k = 0; k < span; ++k) blk_used_[base + k] = 1u;
+                        return (int)base;
+                    }
+                } else {
+                    run = 0;
+                }
             }
         }
         return -1;
     }
 
     bool try_alloc_blocks_at(uint32_t base, uint32_t span) {
-        if (base + span > GlimmerEngine::NUM_KV_BLOCKS) return false;
-        uint64_t pat = (span >= 64u) ? ~0ull : ((1ull << span) - 1ull);
-        uint64_t m = pat << base;
-        if ((free_blk_mask & m) == m) {
-            free_blk_mask &= ~m;
-            return true;
+        if (span == 0u || base + span > blk_used_.size()) return false;
+        for (uint32_t k = 0; k < span; ++k) {
+            if (blk_used_[base + k]) return false;
         }
-        return false;
+        for (uint32_t k = 0; k < span; ++k) blk_used_[base + k] = 1u;
+        return true;
     }
 
     void free_blocks(uint32_t base, uint32_t span) {
-        uint64_t pat = (span >= 64u) ? ~0ull : ((1ull << span) - 1ull);
-        free_blk_mask |= (pat << base);
+        for (uint32_t k = 0; k < span && (base + k) < blk_used_.size(); ++k) {
+            blk_used_[base + k] = 0u;
+        }
     }
 
     std::atomic<uint64_t> st_cycles{0}, st_proposed{0}, st_accepted{0}, st_emitted{0};
@@ -699,7 +746,7 @@ public:
         use_dflash = df && eng->has_dflash();
         free_slots.clear();
         for (uint32_t i = 0; i < max_slots; ++i) free_slots.push_back(i);
-        free_blk_mask = ~0ull;
+        blk_used_.assign(eng->num_kv_blocks(), 0u);
         worker_thread = std::thread([this]() { run(); });
     }
 
@@ -986,7 +1033,7 @@ public:
                     [&](const int32_t* toks, int n_toks, int cached_toks, double /*pf_ms*/) {
                         ws.cached_tokens = (uint32_t)cached_toks;
                         finished_on_prefill = handle_tokens(ws, toks, n_toks);
-                    });
+                    }, &req->cancelled);
                 if (!ok || finished_on_prefill) {
                     if (!ok) {
                         StreamEvent done;
@@ -1139,11 +1186,12 @@ struct HttpRequest {
 
 static bool read_http_request(int fd, std::string& buf, HttpRequest& req) {
     size_t hdr_end = std::string::npos;
-    char tmp[8192];
+    static constexpr size_t MAX_HTTP_BODY_BYTES = 256ull * 1024ull * 1024ull;
+    std::vector<char> tmp(65536);
     while ((hdr_end = buf.find("\r\n\r\n")) == std::string::npos) {
-        ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
+        ssize_t r = ::recv(fd, tmp.data(), tmp.size(), 0);
         if (r <= 0) return false;
-        buf.append(tmp, (size_t)r);
+        buf.append(tmp.data(), (size_t)r);
         if (buf.size() > 64 * 1024 * 1024) return false;
     }
     std::string hdrs = buf.substr(0, hdr_end);
@@ -1193,34 +1241,37 @@ static bool read_http_request(int fd, std::string& buf, HttpRequest& req) {
         while (true) {
             size_t crlf = std::string::npos;
             while ((crlf = buf.find("\r\n")) == std::string::npos) {
-                ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
+                ssize_t r = ::recv(fd, tmp.data(), tmp.size(), 0);
                 if (r <= 0) return false;
-                buf.append(tmp, (size_t)r);
+                buf.append(tmp.data(), (size_t)r);
             }
             size_t csz = (size_t)std::strtoull(buf.substr(0, crlf).c_str(), nullptr, 16);
             buf.erase(0, crlf + 2);
             if (csz == 0) {
                 while (buf.size() < 2) {
-                    ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
+                    ssize_t r = ::recv(fd, tmp.data(), tmp.size(), 0);
                     if (r <= 0) return false;
-                    buf.append(tmp, (size_t)r);
+                    buf.append(tmp.data(), (size_t)r);
                 }
                 buf.erase(0, 2);
                 break;
             }
+            if (req.body.size() + csz > MAX_HTTP_BODY_BYTES) return false;
             while (buf.size() < csz + 2) {
-                ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
+                ssize_t r = ::recv(fd, tmp.data(), tmp.size(), 0);
                 if (r <= 0) return false;
-                buf.append(tmp, (size_t)r);
+                buf.append(tmp.data(), (size_t)r);
             }
             req.body.append(buf, 0, csz);
             buf.erase(0, csz + 2);
         }
     } else if (content_length > 0) {
+        if (content_length > MAX_HTTP_BODY_BYTES) return false;
+        if (buf.capacity() < content_length + 64) buf.reserve(content_length + 64);
         while (buf.size() < content_length) {
-            ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
+            ssize_t r = ::recv(fd, tmp.data(), tmp.size(), 0);
             if (r <= 0) return false;
-            buf.append(tmp, (size_t)r);
+            buf.append(tmp.data(), (size_t)r);
         }
         req.body.assign(buf, 0, content_length);
         buf.erase(0, content_length);
@@ -1235,23 +1286,23 @@ static std::string make_health_json(ServerCtx* sc, bool include_status) {
     uint64_t emit = sc->worker->st_emitted.load(std::memory_order_relaxed);
     double mean_em = cyc ? ((double)emit / (double)cyc) : 0.0;
     double acc_pct = prop ? (100.0 * (double)acc / (double)prop) : 0.0;
-    char buf[640];
+    char buf[768];
     if (include_status) {
         snprintf(buf, sizeof(buf),
-            "{\"status\":\"ok\",\"engine\":\"muse-glimmer-1.5-metal\",\"device\":\"%s\",\"slots\":%u,\"max_ctx\":%u,"
+            "{\"status\":\"ok\",\"engine\":\"muse-glimmer-1.5-metal\",\"device\":\"%s\",\"slots\":%u,\"max_ctx\":%u,\"kv_pool_tokens\":%u,"
             "\"dflash2\":{\"enabled\":%s,\"cycles\":%llu,\"proposed\":%llu,\"accepted\":%llu,\"emitted\":%llu,"
             "\"mean_emit\":%.3f,\"accept_pct\":%.2f}}",
-            json_escape(sc->eng->device_name()).c_str(), sc->worker->max_slots, sc->eng->max_ctx(),
+            json_escape(sc->eng->device_name()).c_str(), sc->worker->max_slots, sc->eng->max_ctx(), sc->eng->global_kv_cap(),
             sc->worker->use_dflash ? "true" : "false",
             (unsigned long long)cyc, (unsigned long long)prop,
             (unsigned long long)acc, (unsigned long long)emit,
             mean_em, acc_pct);
     } else {
         snprintf(buf, sizeof(buf),
-            "{\"engine\":\"muse-glimmer-1.5-metal\",\"device\":\"%s\",\"slots\":%u,\"max_ctx\":%u,"
+            "{\"engine\":\"muse-glimmer-1.5-metal\",\"device\":\"%s\",\"slots\":%u,\"max_ctx\":%u,\"kv_pool_tokens\":%u,"
             "\"dflash2\":{\"enabled\":%s,\"cycles\":%llu,\"proposed\":%llu,\"accepted\":%llu,\"emitted\":%llu,"
             "\"mean_emit\":%.3f,\"accept_pct\":%.2f}}",
-            json_escape(sc->eng->device_name()).c_str(), sc->worker->max_slots, sc->eng->max_ctx(),
+            json_escape(sc->eng->device_name()).c_str(), sc->worker->max_slots, sc->eng->max_ctx(), sc->eng->global_kv_cap(),
             sc->worker->use_dflash ? "true" : "false",
             (unsigned long long)cyc, (unsigned long long)prop,
             (unsigned long long)acc, (unsigned long long)emit,
@@ -1262,15 +1313,34 @@ static std::string make_health_json(ServerCtx* sc, bool include_status) {
 
 static std::string make_models_json(ServerCtx* sc) {
     long long now = (long long)time(nullptr);
-    char buf[640];
+    char buf[768];
     snprintf(buf, sizeof(buf),
         "{\"object\":\"list\",\"data\":["
-        "{\"id\":\"%s\",\"object\":\"model\",\"created\":%lld,\"owned_by\":\"muse-glimmer-1.5-metal\"},"
-        "{\"id\":\"meta-models/Muse-Glimmer-1.5-30B\",\"object\":\"model\",\"created\":%lld,\"owned_by\":\"muse-glimmer-1.5-metal\"}"
+        "{\"id\":\"%s\",\"object\":\"model\",\"created\":%lld,\"owned_by\":\"muse-glimmer-1.5-metal\",\"max_model_len\":%u},"
+        "{\"id\":\"meta-models/Muse-Glimmer-1.5-30B\",\"object\":\"model\",\"created\":%lld,\"owned_by\":\"muse-glimmer-1.5-metal\",\"max_model_len\":%u}"
         "]}",
-        json_escape(sc->model_name).c_str(), now, now);
+        json_escape(sc->model_name).c_str(), now, sc->eng->max_ctx(), now, sc->eng->max_ctx());
     return std::string(buf);
 }
+
+static bool validate_and_clamp_prompt(int fd, ServerCtx* sc, ParsedPrompt& pp, bool keep_alive) {
+    uint32_t mctx = sc->eng->max_ctx();
+    if (pp.ids.size() >= mctx) {
+        char err[256];
+        snprintf(err, sizeof(err),
+            "{\"error\":{\"message\":\"Prompt length (%zu tokens) exceeds maximum context length (%u tokens)\",\"type\":\"invalid_request_error\"}}",
+            pp.ids.size(), mctx);
+        send_http_json(fd, 400, "Bad Request", err, keep_alive);
+        return false;
+    }
+    uint32_t avail_out = mctx - (uint32_t)pp.ids.size();
+    if ((uint32_t)pp.max_tokens > avail_out) {
+        pp.max_tokens = (int)avail_out;
+    }
+    return true;
+}
+
+static constexpr int SSE_KEEPALIVE_MS = 10000;
 
 struct TokGuard {
     std::atomic<uint32_t>& cnt;
@@ -1284,6 +1354,7 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
     }
+    if (!validate_and_clamp_prompt(fd, sc, pp, req.keep_alive)) return true;
 
     auto greq = std::make_shared<GenRequest>();
     greq->prompt_ids = std::move(pp.ids);
@@ -1306,7 +1377,11 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
         if (!send_sse_headers(fd, req.keep_alive)) { greq->cancelled.store(true); return false; }
         bool first_delta = true;
         StreamEvent ev;
-        while (greq->pop_event(ev)) {
+        while (true) {
+            if (!greq->pop_event_for(ev, SSE_KEEPALIVE_MS)) {
+                if (!send_chunk(fd, ": keepalive\n\n")) { greq->cancelled.store(true); return false; }
+                continue;
+            }
             pt = ev.prompt_tokens; ct = ev.cached_tokens; gt = ev.gen_tokens;
             if (ev.type == StreamEvent::TOKENS) {
                 std::string sse_batch;
@@ -1469,6 +1544,7 @@ static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& 
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
     }
+    if (!validate_and_clamp_prompt(fd, sc, pp, req.keep_alive)) return true;
 
     auto greq = std::make_shared<GenRequest>();
     greq->prompt_ids = std::move(pp.ids);
@@ -1489,7 +1565,11 @@ static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& 
     if (pp.stream) {
         if (!send_sse_headers(fd, req.keep_alive)) { greq->cancelled.store(true); return false; }
         StreamEvent ev;
-        while (greq->pop_event(ev)) {
+        while (true) {
+            if (!greq->pop_event_for(ev, SSE_KEEPALIVE_MS)) {
+                if (!send_chunk(fd, ": keepalive\n\n")) { greq->cancelled.store(true); return false; }
+                continue;
+            }
             pt = ev.prompt_tokens; ct = ev.cached_tokens; gt = ev.gen_tokens;
             if (ev.type == StreamEvent::TOKENS) {
                 std::string delta;
@@ -1593,6 +1673,7 @@ static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& 
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
     }
+    if (!validate_and_clamp_prompt(fd, sc, pp, req.keep_alive)) return true;
 
     auto greq = std::make_shared<GenRequest>();
     greq->prompt_ids = std::move(pp.ids);
@@ -1620,7 +1701,11 @@ static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& 
         int cur_btype = -1;
         std::string content_tail;
         StreamEvent ev;
-        while (greq->pop_event(ev)) {
+        while (true) {
+            if (!greq->pop_event_for(ev, SSE_KEEPALIVE_MS)) {
+                if (!send_chunk(fd, "event: ping\ndata: {\"type\":\"ping\"}\n\n")) { greq->cancelled.store(true); return false; }
+                continue;
+            }
             pt = ev.prompt_tokens; ct = ev.cached_tokens; gt = ev.gen_tokens;
             if (ev.type == StreamEvent::TOKENS) {
                 std::string sse_batch;
@@ -1818,7 +1903,7 @@ int main(int argc, char** argv) {
     std::string model_name = getenv("GLIMMER_MODEL_NAME") ? getenv("GLIMMER_MODEL_NAME") : "muse-glimmer-1.5-30b-metal";
     std::string host       = getenv("GLIMMER_HOST")       ? getenv("GLIMMER_HOST")       : (getenv("HOST") ? getenv("HOST") : "0.0.0.0");
     int port               = getenv("GLIMMER_PORT")       ? atoi(getenv("GLIMMER_PORT")) : (getenv("PORT") ? atoi(getenv("PORT")) : 8128);
-    uint32_t max_ctx       = getenv("GLIMMER_MAX_CTX")    ? (uint32_t)atoi(getenv("GLIMMER_MAX_CTX")) : (getenv("MAX_CTX") ? (uint32_t)atoi(getenv("MAX_CTX")) : 32768u);
+    uint32_t max_ctx       = getenv("GLIMMER_MAX_CTX")    ? (uint32_t)atoi(getenv("GLIMMER_MAX_CTX")) : (getenv("MAX_CTX") ? (uint32_t)atoi(getenv("MAX_CTX")) : GlimmerEngine::MAX_NATIVE_CTX);
     uint32_t slots         = getenv("GLIMMER_SLOTS")      ? (uint32_t)atoi(getenv("GLIMMER_SLOTS"))   : 0u; // 0 = auto (16 Ultra, 8 Max)
     bool use_dflash        = getenv("GLIMMER_DISABLE_DFLASH") ? (atoi(getenv("GLIMMER_DISABLE_DFLASH")) == 0) : true;
     std::string shader_path;
@@ -1902,8 +1987,8 @@ int main(int argc, char** argv) {
     g_listen_fd.store(lfd);
 
     double ready_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    fprintf(stderr, "[muse-glimmer-http] Ready on http://%s:%d in %.2fs (slots=%u, max_ctx=%u, dflash2=%d, ultra=%d)\n",
-            host.c_str(), port, ready_s, worker.max_slots, max_ctx,
+    fprintf(stderr, "[muse-glimmer-http] Ready on http://%s:%d in %.2fs (slots=%u, max_ctx=%u, kv_pool=%u, dflash2=%d, ultra=%d)\n",
+            host.c_str(), port, ready_s, worker.max_slots, eng.max_ctx(), eng.global_kv_cap(),
             worker.use_dflash ? 1 : 0, eng.is_ultra() ? 1 : 0);
 
     while (!g_shutdown.load()) {

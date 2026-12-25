@@ -11,7 +11,7 @@ fi
 
 HOST="${GLIMMER_HOST:-${HOST:-0.0.0.0}}"
 PORT="${GLIMMER_PORT:-${PORT:-8128}}"
-MAX_CTX="${GLIMMER_MAX_CTX:-${MAX_CTX:-32768}}"
+MAX_CTX="${GLIMMER_MAX_CTX:-${MAX_CTX:-1048576}}"
 
 if [[ -n "${GLIMMER_MODEL_DIR:-}" ]]; then MODEL_DIR="$GLIMMER_MODEL_DIR"
 elif [[ -n "${MODEL_DIR:-}" ]]; then MODEL_DIR="$MODEL_DIR"
@@ -44,7 +44,8 @@ Environment variables:
   DRAFT_DIR / GLIMMER_DFLASH_DIR  DFlash-2 assistant directory (default: auto-detected)
   HOST / GLIMMER_HOST             Bind host (default: 0.0.0.0)
   PORT / GLIMMER_PORT             Bind port (default: 8128)
-  MAX_CTX / GLIMMER_MAX_CTX       Max context per slot (default: 32768)
+  MAX_CTX / GLIMMER_MAX_CTX       Max context per slot up to 1048576 (default: 1048576)
+  GLIMMER_KV_POOL_TOK             Elastic Global KV pool tokens (auto: 2097152 on >=256G Ultra = 26 GiB lazy virtual)
   GLIMMER_SLOTS                   Concurrent slots 1..64 on Elastic KV Pool (auto: 64 Ultra / 16 Max)
   GLIMMER_C8_MAX_B                Max verify tokens for c5..c8 bursts (default: 64)
   GLIMMER_C16_MAX_B               Max verify tokens for c9..c16 bursts (default: 96 Ultra / 64 Max)

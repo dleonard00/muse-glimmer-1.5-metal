@@ -17,32 +17,47 @@ def main():
     from collections import OrderedDict
     MAX_CACHE = 128
     MAX_PREFIX_CACHE = 64
+    HUGE_CHAR_THRESH = 131072
+    MAX_HUGE_CACHE = 4
     full_cache = OrderedDict()
     prefix_cache = OrderedDict()
     msg_cache = OrderedDict()
+    huge_full_cache = OrderedDict()
+    huge_prefix_cache = OrderedDict()
+    huge_msg_cache = OrderedDict()
+
+    def get_prefix(k: str):
+        c = huge_prefix_cache if len(k) > HUGE_CHAR_THRESH else prefix_cache
+        v = c.get(k)
+        if v is not None:
+            c.move_to_end(k)
+        return v
 
     def put_prefix(k: str, v: list):
-        prefix_cache[k] = v
-        if len(prefix_cache) > MAX_PREFIX_CACHE:
-            prefix_cache.popitem(last=False)
+        c = huge_prefix_cache if len(k) > HUGE_CHAR_THRESH else prefix_cache
+        lim = MAX_HUGE_CACHE if len(k) > HUGE_CHAR_THRESH else MAX_PREFIX_CACHE
+        c[k] = v
+        if len(c) > lim:
+            c.popitem(last=False)
 
     def encode_cached(rendered: str):
-        hit = full_cache.get(rendered)
+        fc = huge_full_cache if len(rendered) > HUGE_CHAR_THRESH else full_cache
+        fc_lim = MAX_HUGE_CACHE if len(rendered) > HUGE_CHAR_THRESH else MAX_CACHE
+        hit = fc.get(rendered)
         if hit is not None:
-            full_cache.move_to_end(rendered)
+            fc.move_to_end(rendered)
             return hit
 
         ids = None
         # Move 37 R7: 2-Level Bit-Exact Prefix LRU:
         #   Level 1: <|eot|> turn boundary (multi-turn chat)
-        #   Level 2: \n\n document-prefix boundary (long single-turn RAG / tail-edit 4K & 16K: 138x-317x faster!)
+        #   Level 2: \n\n document-prefix boundary (long single-turn RAG / tail-edit 4K..1M: 138x-317x faster!)
         cut = rendered.rfind("<|eot|>")
         if cut > 0:
             cut_end = cut + len("<|eot|>")
             pfx = rendered[:cut_end]
-            p_ids = prefix_cache.get(pfx)
+            p_ids = get_prefix(pfx)
             if p_ids is not None:
-                prefix_cache.move_to_end(pfx)
                 ids = p_ids + tok.encode(rendered[cut_end:], add_special_tokens=False)
             else:
                 # Check if an earlier turn boundary is cached
@@ -50,9 +65,8 @@ def main():
                 if prev_cut > 0:
                     prev_end = prev_cut + len("<|eot|>")
                     ppfx = rendered[:prev_end]
-                    pp_ids = prefix_cache.get(ppfx)
+                    pp_ids = get_prefix(ppfx)
                     if pp_ids is not None:
-                        prefix_cache.move_to_end(ppfx)
                         p_ids = pp_ids + tok.encode(rendered[prev_end:cut_end], add_special_tokens=False)
                         put_prefix(pfx, p_ids)
                         ids = p_ids + tok.encode(rendered[cut_end:], add_special_tokens=False)
@@ -63,10 +77,8 @@ def main():
             if nl_cut > 512 and (nl_cut + 2 < len(rendered)) and rendered[nl_cut + 2] != "\n":
                 pfx2 = rendered[:nl_cut + 2]
                 sfx2 = rendered[nl_cut + 2:]
-                p_ids2 = prefix_cache.get(pfx2)
-                if p_ids2 is not None:
-                    prefix_cache.move_to_end(pfx2)
-                else:
+                p_ids2 = get_prefix(pfx2)
+                if p_ids2 is None:
                     p_ids2 = tok.encode(pfx2, add_special_tokens=False)
                     put_prefix(pfx2, p_ids2)
                 ids = p_ids2 + tok.encode(sfx2, add_special_tokens=False)
@@ -74,7 +86,7 @@ def main():
                 if cut > nl_cut + 2:
                     cut_end = cut + len("<|eot|>")
                     tpfx = rendered[:cut_end]
-                    if tpfx not in prefix_cache:
+                    if get_prefix(tpfx) is None:
                         put_prefix(tpfx, p_ids2 + tok.encode(rendered[nl_cut + 2:cut_end], add_special_tokens=False))
 
         if ids is None:
@@ -87,9 +99,9 @@ def main():
             else:
                 ids = tok.encode(rendered, add_special_tokens=False)
 
-        full_cache[rendered] = ids
-        if len(full_cache) > MAX_CACHE:
-            full_cache.popitem(last=False)
+        fc[rendered] = ids
+        if len(fc) > fc_lim:
+            fc.popitem(last=False)
         return ids
 
     sys.stdout.write("READY\n")
@@ -220,15 +232,19 @@ def main():
                 if tools:
                     kw["tools"] = tools
 
-                # Move 37 R5: Exact raw-request LRU cache BEFORE Jinja2 apply_chat_template (saves ~4-10ms on warm 4K/16K!)
+                # Move 37 R5: Exact raw-request LRU cache BEFORE Jinja2 apply_chat_template (saves ~4-10ms on warm 4K..1M!)
                 msg_key = None
+                msg_is_huge = False
                 if not tools and not kw and not has_extra_fields:
+                    total_chars = sum(len(m["content"]) for m in norm_msgs)
+                    msg_is_huge = (total_chars > HUGE_CHAR_THRESH)
+                    mc = huge_msg_cache if msg_is_huge else msg_cache
                     msg_key = (eff, force_no_think, tuple((m["role"], m["content"]) for m in norm_msgs))
-                    hit_ids = msg_cache.get(msg_key)
+                    hit_ids = mc.get(msg_key)
                 else:
                     hit_ids = None
                 if hit_ids is not None:
-                    msg_cache.move_to_end(msg_key)
+                    (huge_msg_cache if msg_is_huge else msg_cache).move_to_end(msg_key)
                     if force_no_think:
                         start_in_content = True
                     ids = hit_ids
@@ -245,16 +261,18 @@ def main():
                         start_in_content = True
                     ids = encode_cached(rendered)
                     if msg_key is not None:
-                        msg_cache[msg_key] = ids
-                        if len(msg_cache) > MAX_CACHE:
-                            msg_cache.popitem(last=False)
+                        mc = huge_msg_cache if msg_is_huge else msg_cache
+                        mc_lim = MAX_HUGE_CACHE if msg_is_huge else MAX_CACHE
+                        mc[msg_key] = ids
+                        if len(mc) > mc_lim:
+                            mc.popitem(last=False)
 
             stop = body.get("stop_sequences" if endpoint == "anthropic" else "stop") or []
             if isinstance(stop, str):
                 stop = [stop]
             max_toks = int(body.get("max_completion_tokens") or body.get("max_tokens") or (1024 if endpoint == "anthropic" else 2048))
+            # Emit scalar fields BEFORE "ids" so C++ parses scalars in O(1) even for 1M-token prompts!
             out = {
-                "ids": ids,
                 "start_in_content": start_in_content,
                 "stream": bool(body.get("stream", False)),
                 "max_tokens": max_toks,
@@ -266,6 +284,7 @@ def main():
                 "seed": body.get("seed"),
                 "stop": stop,
                 "model": body.get("model") or "",
+                "ids": ids,
             }
             sys.stdout.write(json.dumps(out) + "\n")
             sys.stdout.flush()
